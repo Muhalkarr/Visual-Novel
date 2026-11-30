@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   Wand2
 } from 'lucide-react';
+import { BUNDLED_VISUAL_ASSETS } from '../data/visualAssets';
 
 export type DialogueMood = 'neutral' | 'suspicious' | 'friendly' | 'alarmed';
 export type ConditionStat = 'none' | 'stealth' | 'charm' | 'money' | 'isNight' | 'photos';
@@ -62,7 +63,7 @@ const INITIAL_ASSETS: VnVisualAsset[] = [
     label: 'Koridor Asrama Malam (CG)',
     kind: 'background',
     flutterPath: 'assets/images/vn/bg_hallway_night.jpg',
-    src: '/src/assets/images/vn_bg_hallway_night_1795535730495.jpg',
+    src: BUNDLED_VISUAL_ASSETS.vnBgHallwayNight,
     resolution: '1280x720 (16:9)',
   },
   {
@@ -70,7 +71,7 @@ const INITIAL_ASSETS: VnVisualAsset[] = [
     label: 'Ruang Klub Fotografi (CG)',
     kind: 'background',
     flutterPath: 'assets/images/vn/bg_club_room.jpg',
-    src: '/src/assets/images/vn_bg_club_room_1795535731066.jpg',
+    src: BUNDLED_VISUAL_ASSETS.vnBgClubRoom,
     resolution: '1280x720 (16:9)',
   },
   {
@@ -78,7 +79,7 @@ const INITIAL_ASSETS: VnVisualAsset[] = [
     label: 'Satpam Asrama (Sprite)',
     kind: 'sprite',
     flutterPath: 'assets/images/vn/sprite_guard.jpg',
-    src: '/src/assets/images/vn_sprite_guard_1795535731231.jpg',
+    src: BUNDLED_VISUAL_ASSETS.vnSpriteGuard,
     resolution: '600x800 (3:4)',
   },
   {
@@ -86,7 +87,7 @@ const INITIAL_ASSETS: VnVisualAsset[] = [
     label: 'Pengurus Asrama (Sprite)',
     kind: 'sprite',
     flutterPath: 'assets/images/vn/sprite_manager.jpg',
-    src: '/src/assets/images/vn_sprite_manager_1795535731087.jpg',
+    src: BUNDLED_VISUAL_ASSETS.vnSpriteManager,
     resolution: '600x800 (3:4)',
   },
 ];

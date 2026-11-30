@@ -22,12 +22,33 @@ export interface CapturedReplayFrame {
   eventNote: string;
 }
 
+export type ReplayChoiceRiskLevel = 'safe' | 'risky' | 'timeout';
+
+export interface ReplayChoiceEntry {
+  id: string;
+  timestampMs: number;
+  recordedAt: string;
+  dayCount: number;
+  gameTimeMinutes: number;
+  roomId: string;
+  roomName: string;
+  charId: string;
+  speakerName: string;
+  nodeId: string;
+  choiceId: string;
+  choiceLabel: string;
+  riskLevel: ReplayChoiceRiskLevel;
+  affectionDelta: number;
+  suspicionDelta: number;
+}
+
 export interface CapturedReplaySession {
   id: string;
   name: string;
   source: 'sandbox' | 'imported' | 'sample';
   createdAt: string;
   frames: CapturedReplayFrame[];
+  choiceHistory?: ReplayChoiceEntry[];
 }
 
 export const REPLAY_STORAGE_KEY = 'flame_studio_replay_sessions_v1';
@@ -110,7 +131,69 @@ export function buildSampleReplaySession(): CapturedReplaySession {
     source: 'sample',
     createdAt: '2026-11-26 23:00',
     frames,
+    choiceHistory: [
+      {
+        id: 'sample_choice_1',
+        timestampMs: 0,
+        recordedAt: '22:45:10',
+        dayCount: 1,
+        gameTimeMinutes: 22 * 60 + 45,
+        roomId: 'campus_dorm',
+        roomName: 'Kamar Apartemen',
+        charId: 'yuna_pixel',
+        speakerName: 'Yuna',
+        nodeId: 'yuna_greet_night',
+        choiceId: 'ask_package',
+        choiceLabel: 'Tanyakan asal paket misterius malam ini',
+        riskLevel: 'safe',
+        affectionDelta: 4,
+        suspicionDelta: 0,
+      },
+      {
+        id: 'sample_choice_2',
+        timestampMs: 3800,
+        recordedAt: '22:52:04',
+        dayCount: 1,
+        gameTimeMinutes: 22 * 60 + 52,
+        roomId: 'campus_observatory',
+        roomName: 'Atap Observatorium',
+        charId: 'rina_romance',
+        speakerName: 'Rina',
+        nodeId: 'rina_camera_probe',
+        choiceId: 'confront_lens',
+        choiceLabel: 'Desak soal foto diam-diam di koridor 2F',
+        riskLevel: 'risky',
+        affectionDelta: -3,
+        suspicionDelta: 14,
+      },
+    ],
   };
+}
+
+export function normalizeReplaySession(session: CapturedReplaySession): CapturedReplaySession {
+  return {
+    ...session,
+    frames: Array.isArray(session.frames) ? session.frames : [],
+    choiceHistory: Array.isArray(session.choiceHistory) ? session.choiceHistory : [],
+  };
+}
+
+export function appendChoiceToReplaySessionList(
+  sessions: CapturedReplaySession[],
+  activeSessionId: string,
+  entry: ReplayChoiceEntry
+): { sessions: CapturedReplaySession[]; activeId: string } {
+  const baseSessions = sessions.length > 0 ? sessions : [buildSampleReplaySession()];
+  const targetIdx = baseSessions.findIndex((s) => s.id === activeSessionId);
+  const resolvedIdx = targetIdx >= 0 ? targetIdx : 0;
+  const targetSession = normalizeReplaySession(baseSessions[resolvedIdx]);
+  const updatedSession: CapturedReplaySession = {
+    ...targetSession,
+    choiceHistory: [...(targetSession.choiceHistory ?? []), entry].slice(-60),
+  };
+  const next = [...baseSessions];
+  next[resolvedIdx] = updatedSession;
+  return { sessions: next, activeId: updatedSession.id };
 }
 
 export function loadStoredReplaySessions(): CapturedReplaySession[] {
@@ -119,7 +202,7 @@ export function loadStoredReplaySessions(): CapturedReplaySession[] {
     if (raw) {
       const parsed = JSON.parse(raw) as CapturedReplaySession[];
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+        return parsed.map(normalizeReplaySession);
       }
     }
   } catch {

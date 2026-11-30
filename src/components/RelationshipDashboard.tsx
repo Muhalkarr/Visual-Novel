@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Download,
+  Flame,
+  Gift,
   GitBranch,
   Heart,
+  HeartHandshake,
   History,
   MessageSquare,
   ShieldCheck,
@@ -18,6 +21,7 @@ import {
   RomanceCharacterDef,
   RomanceCharacterId,
 } from '../types/studioGameSchema';
+import { applyApologyGift, applyPeaceDate } from '../engine/RecLifeCycleManager';
 import { DialogueBranchManager } from '../engine/DialogueBranchManager';
 import { SFXManager } from '../engine/SFXManager';
 import { StorySaveManager } from '../engine/StorySaveManager';
@@ -27,6 +31,7 @@ import {
   VisualNovelRelationshipEngine,
 } from '../engine/VisualNovelRelationshipEngine';
 import { ManagedPixelPortrait } from './PixelVnSprites';
+import { ReputationBadgeWidget } from './ReputationBadgeWidget';
 
 export interface CharacterEngineMetrics {
   character: RomanceCharacterDef;
@@ -200,6 +205,8 @@ export const RelationshipDashboard: React.FC<RelationshipDashboardProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          <ReputationBadgeWidget progress={progress} />
+
           {/* Stamina, Coins & Save JSON Portability Bar */}
           <div className="bg-[#1b1924] border-2 border-[#3e3a4d] p-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4 font-pixel text-xs tabular-nums">
@@ -279,17 +286,28 @@ export const RelationshipDashboard: React.FC<RelationshipDashboardProps> = ({
                   ROMANCE_GIFTS.find((g) => g.id === ch.favoriteGift)?.name ?? ch.favoriteGift;
                 const slotRoom = ch.schedule[slotKey].roomId;
                 const condStatus = branchMgr?.getConditionalStoryStatus(ch.id);
+                const angryInfo = progress.angryCharacters?.[ch.id];
+                const jeal = progress.jealousyMap?.[ch.id] ?? 0;
+                const portraitExpr = angryInfo
+                  ? 'angry'
+                  : jeal >= 45
+                    ? 'sad'
+                    : aff >= 65
+                      ? 'happy'
+                      : 'neutral';
 
                 return (
                   <div
                     key={ch.id}
-                    className="bg-[#09080c] border-2 border-[#302c3d] p-3 flex flex-col justify-between gap-2.5"
+                    className={`bg-[#09080c] border-2 p-3 flex flex-col justify-between gap-2.5 ${
+                      angryInfo ? 'border-rose-500/70' : 'border-[#302c3d]'
+                    }`}
                   >
                     <div className="flex items-start gap-3">
                       <div className="w-14 h-14 bg-[#1b1924] border border-[#3e3a4d] shrink-0 overflow-hidden flex items-end justify-center">
                         <ManagedPixelPortrait
                           characterId={ch.id}
-                          expression={aff >= 65 ? 'happy' : 'neutral'}
+                          expression={portraitExpr}
                           className="w-12 h-12"
                         />
                       </div>
@@ -317,13 +335,72 @@ export const RelationshipDashboard: React.FC<RelationshipDashboardProps> = ({
                             {charHistoryCount} Log · Target {condStatus?.nextMilestoneAffection ?? 100}%
                           </span>
                         </div>
+                        {jeal > 0 && (
+                          <div className="mt-1 flex items-center justify-between text-[10px] font-mono text-amber-300 tabular-nums">
+                            <span className="inline-flex items-center gap-1">
+                              <Flame className="w-3 h-3 text-amber-400" />
+                              Kecemburuan
+                            </span>
+                            <span>{jeal}%</span>
+                          </div>
+                        )}
                       </div>
                     </div>
+
+                    {angryInfo && (
+                      <div className="px-2 py-1.5 bg-rose-950/50 border border-rose-400/60 text-[10px] font-mono text-rose-200 space-y-0.5">
+                        <div className="font-bold text-rose-100">
+                          STATUS MARAH (Lv.{angryInfo.severity})
+                        </div>
+                        <div className="line-clamp-2">{angryInfo.reason}</div>
+                      </div>
+                    )}
 
                     {condStatus?.activeRuleTitle && (
                       <div className="px-2 py-1 bg-amber-500/10 border border-amber-400/50 text-[10px] font-mono text-amber-200 flex items-center gap-1.5">
                         <GitBranch className="w-3 h-3 shrink-0 text-amber-300" />
                         <span className="truncate">Siap: {condStatus.activeRuleTitle}</span>
+                      </div>
+                    )}
+
+                    {(angryInfo || jeal >= 25) && (
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const res = applyApologyGift(progress, ch.id);
+                            if (!res.ok) {
+                              sfxManager?.playUiSelect('negative');
+                              setImportStatus({ tone: 'warning', message: res.message });
+                              return;
+                            }
+                            sfxManager?.playUiSelect('positive');
+                            relEngine.syncExternalProgress(res.nextProgress);
+                            setImportStatus({ tone: 'success', message: res.message });
+                          }}
+                          className="py-1.5 px-2 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/60 text-[10px] font-mono text-emerald-200 inline-flex items-center justify-center gap-1"
+                        >
+                          <Gift className="w-3 h-3" />
+                          Hadiah Maaf
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const res = applyPeaceDate(progress, ch.id);
+                            if (!res.ok) {
+                              sfxManager?.playUiSelect('negative');
+                              setImportStatus({ tone: 'warning', message: res.message });
+                              return;
+                            }
+                            sfxManager?.playUiSelect('positive');
+                            relEngine.syncExternalProgress(res.nextProgress);
+                            setImportStatus({ tone: 'success', message: res.message });
+                          }}
+                          className="py-1.5 px-2 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/60 text-[10px] font-mono text-rose-200 inline-flex items-center justify-center gap-1"
+                        >
+                          <HeartHandshake className="w-3 h-3" />
+                          Kencan Damai
+                        </button>
                       </div>
                     )}
 

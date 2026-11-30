@@ -12,6 +12,18 @@ export type UiSfxVariant =
   | 'negative'
   | 'tab';
 
+export const CHARACTER_VOICE_PROFILES: Record<
+  string,
+  { baseHz: number; varianceHz: number; waveform: OscillatorType; durationSec: number }
+> = {
+  yuna_pixel: { baseHz: 780, varianceHz: 110, waveform: 'square', durationSec: 0.032 },
+  kaede_lit: { baseHz: 630, varianceHz: 75, waveform: 'triangle', durationSec: 0.036 },
+  rina_romance: { baseHz: 730, varianceHz: 95, waveform: 'square', durationSec: 0.03 },
+  nadia_cafe: { baseHz: 680, varianceHz: 85, waveform: 'triangle', durationSec: 0.034 },
+  kaito_music: { baseHz: 450, varianceHz: 65, waveform: 'triangle', durationSec: 0.038 },
+  system: { baseHz: 540, varianceHz: 50, waveform: 'sine', durationSec: 0.028 },
+};
+
 export class SFXManager {
   private ctx: AudioContext | null = null;
   private outputBus: GainNode | null = null;
@@ -96,6 +108,32 @@ export class SFXManager {
 
     const pitch = basePitchHz + Math.floor(Math.random() * 140);
     this.scheduleTone(audio.ctx, audio.bus, pitch, 'square', audio.ctx.currentTime, 0.032, 0.048);
+  }
+
+  /**
+   * Triggers a speaker-specific character voice bleep during VN dialogue rendering.
+   */
+  public playCharacterVoiceBleep(speakerId?: string): void {
+    if (this.muted || this.masterVolume * this.sfxVolume <= 0.01) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastTickAt < 50) return;
+    this.lastTickAt = nowMs;
+
+    const audio = this.ensureContext();
+    if (!audio) return;
+
+    const profile =
+      (speakerId ? CHARACTER_VOICE_PROFILES[speakerId] : undefined) ?? CHARACTER_VOICE_PROFILES.system;
+    const pitch = profile.baseHz + Math.floor((Math.random() - 0.3) * profile.varianceHz);
+    this.scheduleTone(
+      audio.ctx,
+      audio.bus,
+      pitch,
+      profile.waveform,
+      audio.ctx.currentTime,
+      profile.durationSec,
+      0.044
+    );
   }
 
   /**

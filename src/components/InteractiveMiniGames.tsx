@@ -236,7 +236,7 @@ export const DoorLockpickMiniGame: React.FC<DoorLockpickMiniGameProps> = ({
           <div className="flex items-center gap-2">
             {clampedSkill > 0 && (
               <span className="text-[10px] font-mono text-emerald-300 bg-emerald-950/50 border border-emerald-500/40 px-2 py-0.5 rounded">
-                Mastery +{clampedSkill}
+                {locale === 'en' ? `Mastery +${clampedSkill}` : `Keahlian Kunci +${clampedSkill}`}
               </span>
             )}
             <button type="button" onClick={onCancel} className="p-1 text-slate-400 hover:text-white">
@@ -331,7 +331,7 @@ const DATE_QUIZ_BANK: Record<
     ],
   },
   kaede_lit: {
-    questionId: 'Kaede: "Have you read The Brothers Karamazov? Bagian mana yang paling berkesan untukmu?"',
+    questionId: 'Kaede: "Apakah kamu pernah membaca novel The Brothers Karamazov? Bagian mana yang paling berkesan untukmu?"',
     questionEn: 'Kaede: "Have you read The Brothers Karamazov? Which part stayed with you?"',
     options: [
       { labelId: 'Dialog Alyosha tentang kehangatan dan kejujuran manusia', labelEn: 'Alyosha’s dialogue on warmth and honesty', bonus: 12 },

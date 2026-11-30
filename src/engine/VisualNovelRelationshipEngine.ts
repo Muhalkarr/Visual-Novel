@@ -1,5 +1,9 @@
 import {
+  AliasIdentityId,
+  CASE_BOARD_LINKS,
+  EmergencyPenaltyType,
   InteractionHistoryEntry,
+  MYSTERY_CHAPTERS,
   ROMANCE_CAMPUS_SCHEMA,
   ROMANCE_CHARACTERS,
   ROMANCE_GIFTS,
@@ -7,12 +11,29 @@ import {
   RomanceCharacterId,
   RomanceGiftId,
   RomanceProgressDao,
+  computeAffinityTier,
+  createDefaultRelationshipAffinity,
   loadRomanceProgressDao,
   normalizeRomanceProgressDao,
   saveRomanceProgressDao,
 } from '../types/studioGameSchema';
 import { MiniGameMode, MiniGameResult } from './MiniGameModule';
 import { EmotionAlias, EmotionKey, normalizeEmotionKey } from './VisualNovelPortraitManager';
+import {
+  applyApologyGift,
+  applyPeaceDate,
+  evaluateJealousyAndGossip,
+  evaluateMysteryArcProgress,
+  resolveConsequencePenalty,
+} from './RecLifeCycleManager';
+import {
+  applyDialogueRiskEscalation,
+  checkDialogueRiskThresholds,
+  decrementSafeChoiceLock,
+  isChoiceLockedByRisk,
+  isRiskyDialogueOption,
+} from './DialogueRiskManager';
+import { pushCampusGazetteEntry } from './MemoryFragmentsCatalog';
 
 export type TimeSlotKey = 'morning' | 'afternoon' | 'evening' | 'night';
 
@@ -35,12 +56,21 @@ export interface VnBranchChoice {
   setFlag?: { key: string; value: boolean | string };
   weekendEventId?: string;
   launchMiniGame?: { mode: MiniGameMode; charId: RomanceCharacterId };
+  unlockSecretRouteId?: string;
+  isRiskyOption?: boolean;
   actionType?:
     | 'confirm_name_yes'
     | 'confirm_name_no'
     | 'open_gift_shop'
     | 'rest_next_day'
     | 'trigger_ending'
+    | 'apology_gift'
+    | 'peace_date'
+    | 'resolve_consequence_pay'
+    | 'resolve_consequence_alibi'
+    | 'resolve_consequence_bail'
+    | 'complete_mystery_climax'
+    | 'complete_prologue'
     | 'close_scene';
 }
 
@@ -100,7 +130,7 @@ export const AFFECTION_EVENTS: AffectionEventDef[] = [
         speakerId: 'yuna_pixel',
         speakerName: 'Yuna',
         sprites: [{ characterId: 'yuna_pixel', expression: 'senyum', position: 'right' }],
-        text: 'The delivery guy had a package for you. Aku titipkan di meja dekat jendela ya, {playerName}!',
+        text: 'Kurir tadi menitipkan paket untukmu. Aku taruh di meja dekat jendela ya, {playerName}!',
         nextNodeId: 'evt_yuna_25_morning_1',
       },
       {
@@ -128,12 +158,12 @@ export const AFFECTION_EVENTS: AffectionEventDef[] = [
           { characterId: 'kaede_lit', expression: 'netral', position: 'left' },
           { characterId: 'yuna_pixel', expression: 'senyum', position: 'right' },
         ],
-        text: 'Have you read The Brothers Karamazov?',
+        text: 'Apakah kamu pernah membaca novel The Brothers Karamazov?',
         textColor: 'cyan',
         choices: [
           {
             id: 'recall',
-            label: 'TRY TO RECALL',
+            label: 'COBA INGAT',
             highlighted: true,
             affectionDelta: 10,
             targetCharId: 'kaede_lit',
@@ -141,7 +171,7 @@ export const AFFECTION_EVENTS: AffectionEventDef[] = [
           },
           {
             id: 'lie',
-            label: 'LIE',
+            label: 'BERPURA-PURA',
             affectionDelta: 2,
             targetCharId: 'kaede_lit',
             nextNodeId: 'evt_kaede_50_lie',
@@ -203,6 +233,18 @@ export const AFFECTION_EVENTS: AffectionEventDef[] = [
   },
 ];
 
+export interface LoggedVnChoiceEvent {
+  nodeId: string;
+  choiceId: string;
+  choiceLabel: string;
+  charId: string;
+  speakerName: string;
+  roomId: string;
+  riskLevel: 'safe' | 'risky' | 'timeout';
+  affectionDelta: number;
+  suspicionDelta: number;
+}
+
 export interface RelationshipCallbacks {
   onSnapshot?: (snap: RelationshipSnapshot) => void;
   onAffectionEventTriggered?: (event: AffectionEventDef) => void;
@@ -211,6 +253,8 @@ export interface RelationshipCallbacks {
   onRestNextDay?: () => void;
   onTriggerEnding?: (char: RomanceCharacterDef) => void;
   onToast?: (title: string, detail: string, tone: 'info' | 'success' | 'warning') => void;
+  onRiskFxTriggered?: (fx: 'glitched_heart' | 'tense_shutter') => void;
+  onChoiceLogged?: (entry: LoggedVnChoiceEvent) => void;
 }
 
 /**
@@ -257,6 +301,60 @@ export class VisualNovelRelationshipEngine {
       branchFlags: { ...this.progress.branchFlags },
       interactionHistory: [...this.progress.interactionHistory],
       completedWeekendEvents: [...this.progress.completedWeekendEvents],
+      rentState: { ...this.progress.rentState },
+      studentStats: { ...this.progress.studentStats },
+      cameraGear: { ...this.progress.cameraGear },
+      stealthSkills: { ...this.progress.stealthSkills },
+      capturedMediaQueue: this.progress.capturedMediaQueue.map((m) => ({ ...m })),
+      dailySuppliesInventory: { ...this.progress.dailySuppliesInventory },
+      ownedAccessories: [...this.progress.ownedAccessories],
+      angryCharacters: { ...(this.progress.angryCharacters ?? {}) },
+      jealousyMap: { ...(this.progress.jealousyMap ?? {}) },
+      discoveredVantageIds: [...(this.progress.discoveredVantageIds ?? [])],
+      hiddenCameras: (this.progress.hiddenCameras ?? []).map((c) => ({ ...c })),
+      unlockedDiaryClues: [...(this.progress.unlockedDiaryClues ?? [])],
+      onboardingState: {
+        ...(this.progress.onboardingState ?? { unlockedTier: 1, completedSteps: [], studioUnlockAll: false }),
+        completedSteps: [...(this.progress.onboardingState?.completedSteps ?? [])],
+      },
+      relationshipAffinity: this.progress.relationshipAffinity
+        ? {
+            yuna_pixel: { ...this.progress.relationshipAffinity.yuna_pixel },
+            kaede_lit: { ...this.progress.relationshipAffinity.kaede_lit },
+            rina_romance: { ...this.progress.relationshipAffinity.rina_romance },
+            nadia_cafe: { ...this.progress.relationshipAffinity.nadia_cafe },
+            kaito_music: { ...this.progress.relationshipAffinity.kaito_music },
+          }
+        : createDefaultRelationshipAffinity(this.progress.affectionMap),
+      consequenceState: {
+        ...(this.progress.consequenceState ?? {
+          activePenalty: null,
+          lockedRooms: [],
+          lockedFeatures: [],
+          confiscatedCoins: 0,
+          confiscatedGadgets: 0,
+          recoveryObjective: '',
+          triggeredDay: 0,
+        }),
+        lockedRooms: [...(this.progress.consequenceState?.lockedRooms ?? [])],
+        lockedFeatures: [...(this.progress.consequenceState?.lockedFeatures ?? [])],
+      },
+      mysteryArc: {
+        ...(this.progress.mysteryArc ?? {
+          currentChapter: 1,
+          cluesFound: ['clue_yuna_delivery'],
+          climaxUnlocked: false,
+          resolvedEnding: null,
+        }),
+        cluesFound: [...(this.progress.mysteryArc?.cluesFound ?? [])],
+      },
+      workshopUpgrades: {
+        ...(this.progress.workshopUpgrades ?? {
+          viewfinderDurationLv: 0,
+          batteryCapacityLv: 0,
+          tacticalPackLv: 0,
+        }),
+      },
     };
   }
 
@@ -306,6 +404,91 @@ export class VisualNovelRelationshipEngine {
     return nextVal;
   }
 
+  public toggleStudioUnlockAll(enabled: boolean): void {
+    this.progress = {
+      ...this.progress,
+      onboardingState: {
+        ...(this.progress.onboardingState ?? { unlockedTier: 1, completedSteps: [], studioUnlockAll: false }),
+        studioUnlockAll: enabled,
+      },
+    };
+    saveRomanceProgressDao(this.progress);
+    this.emit();
+  }
+
+  private buildPrologueNodes(afterPrologueNextNodeId?: string): Record<string, VnDialogueNode> {
+    return {
+      prologue_1_parcel: {
+        id: 'prologue_1_parcel',
+        speakerId: 'yuna_pixel',
+        speakerName: 'Yuna',
+        roomId: 'campus_dorm',
+        sprites: [{ characterId: 'yuna_pixel', expression: 'surprised', position: 'right' }],
+        text: 'Pagi pertama di Asrama Kampus! Paket misterius tanpa nama pengirim ini berisi kamera DSLR bekas, peta merah kampus, dan daftar 5 nama mahasiswa.',
+        textColor: 'cyan',
+        nextNodeId: 'prologue_2_surveillance',
+      },
+      prologue_2_surveillance: {
+        id: 'prologue_2_surveillance',
+        speakerId: 'rina_romance',
+        speakerName: 'Rina',
+        roomId: 'campus_park',
+        sprites: [
+          { characterId: 'rina_romance', expression: 'angry', position: 'left' },
+          { characterId: 'yuna_pixel', expression: 'sad', position: 'right' },
+        ],
+        text: 'Dewan Pengawas Kampus menyebar kamera pengintai gelap dan menjebak mahasiswa dengan tagihan sewa tinggi. Hanya foto bukti malam dari sudut buta yang bisa membongkar mereka!',
+        textColor: 'amber',
+        nextNodeId: 'prologue_3_rent_alibi',
+      },
+      prologue_3_rent_alibi: {
+        id: 'prologue_3_rent_alibi',
+        speakerId: 'nadia_cafe',
+        speakerName: 'Nadia',
+        roomId: 'campus_cafe',
+        sprites: [{ characterId: 'nadia_cafe', expression: 'neutral', position: 'right' }],
+        text: 'Aturan bertahan hidup di sini jelas: jalin kedekatan & kerja paruh waktu di siang hari untuk membayar sewa dan meredam Heat agar penyamaranmu tetap bersih.',
+        nextNodeId: 'prologue_4_five_targets',
+      },
+      prologue_4_five_targets: {
+        id: 'prologue_4_five_targets',
+        speakerId: 'kaede_lit',
+        speakerName: 'Kaede',
+        roomId: 'campus_library',
+        sprites: [
+          { characterId: 'kaede_lit', expression: 'neutral', position: 'left' },
+          { characterId: 'kaito_music', expression: 'surprised', position: 'right' },
+        ],
+        text: 'Kelima tokoh—Yuna, Rina, Nadia, aku, dan Kaito di Observatorium—memegang potongan teka-teki jaringan itu. Kumpulkan petunjuk dan tingkatkan gadget di Workshop Ponsel.',
+        textColor: 'cyan',
+        nextNodeId: 'prologue_5_ready',
+      },
+      prologue_5_ready: {
+        id: 'prologue_5_ready',
+        speakerId: 'yuna_pixel',
+        speakerName: 'Yuna',
+        roomId: 'campus_dorm',
+        sprites: [{ characterId: 'yuna_pixel', expression: 'happy', position: 'right' }],
+        text: 'Semua petunjuk terhubung di Peta Kasus Ponsel. Siap memulai misi penyamaranmu, {playerName}?',
+        choices: [
+          {
+            id: 'prologue_start_now',
+            label: '★ MULAI PENYELIDIKAN HARI #1',
+            highlighted: true,
+            actionType: 'complete_prologue',
+            nextNodeId: afterPrologueNextNodeId,
+          },
+        ],
+      },
+    };
+  }
+
+  public startMandatoryPrologue(): void {
+    this.dialogueGraph = this.buildPrologueNodes();
+    this.activeNodeId = 'prologue_1_parcel';
+    this.emit();
+  }
+
   public openNamingIntro(): void {
     const pName = this.progress.playerName || 'Nita';
     this.dialogueGraph = {
@@ -313,29 +496,30 @@ export class VisualNovelRelationshipEngine {
         id: 'intro_name_check',
         roomId: 'campus_dorm',
         sprites: [],
-        text: `Other characters will call you ${pName}. Is this ok?`,
+        text: `Karakter lain akan memanggilmu ${pName}. Apakah nama ini sudah sesuai?`,
         choices: [
           {
             id: 'yes',
-            label: 'YES',
+            label: 'YA',
             highlighted: true,
             actionType: 'confirm_name_yes',
-            nextNodeId: 'intro_yuna_delivery',
+            nextNodeId: 'prologue_1_parcel',
           },
           {
             id: 'no',
-            label: 'NO',
+            label: 'TIDAK',
             actionType: 'confirm_name_no',
           },
         ],
       },
+      ...this.buildPrologueNodes('intro_yuna_delivery'),
       intro_yuna_delivery: {
         id: 'intro_yuna_delivery',
         speakerId: 'yuna_pixel',
         speakerName: 'Yuna',
         roomId: 'campus_dorm',
         sprites: [{ characterId: 'yuna_pixel', expression: 'netral', position: 'right' }],
-        text: 'The delivery guy had a package for you.',
+        text: 'Kurir tadi menitipkan sebuah paket untukmu di depan pintu kamar.',
         nextNodeId: 'intro_kaede_visit',
       },
       intro_kaede_visit: {
@@ -347,12 +531,12 @@ export class VisualNovelRelationshipEngine {
           { characterId: 'kaede_lit', expression: 'netral', position: 'left' },
           { characterId: 'yuna_pixel', expression: 'senyum', position: 'right' },
         ],
-        text: 'Have you read The Brothers Karamazov?',
+        text: 'Apakah kamu sudah membaca novel The Brothers Karamazov?',
         textColor: 'cyan',
         choices: [
           {
             id: 'try_recall',
-            label: 'TRY TO RECALL',
+            label: 'COBA INGAT',
             highlighted: true,
             affectionDelta: 8,
             targetCharId: 'kaede_lit',
@@ -360,7 +544,7 @@ export class VisualNovelRelationshipEngine {
           },
           {
             id: 'lie',
-            label: 'LIE',
+            label: 'BERPURA-PURA',
             affectionDelta: 2,
             targetCharId: 'kaede_lit',
             nextNodeId: 'intro_lie_reply',
@@ -380,13 +564,13 @@ export class VisualNovelRelationshipEngine {
         choices: [
           {
             id: 'quiz_kaede',
-            label: 'CHAT QUIZ (KAEDE)',
+            label: 'KUIS OBROLAN (KAEDE)',
             highlighted: true,
             launchMiniGame: { mode: 'chat_quiz', charId: 'kaede_lit' },
           },
           {
             id: 'cafe_mem',
-            label: 'CAFE MEMORY',
+            label: 'MEMORI KAFE',
             launchMiniGame: { mode: 'cafe_memory', charId: 'yuna_pixel' },
           },
           {
@@ -409,7 +593,7 @@ export class VisualNovelRelationshipEngine {
         choices: [
           {
             id: 'cafe_mem',
-            label: 'CAFE MEMORY',
+            label: 'MEMORI KAFE',
             highlighted: true,
             launchMiniGame: { mode: 'cafe_memory', charId: 'yuna_pixel' },
           },
@@ -425,29 +609,57 @@ export class VisualNovelRelationshipEngine {
     this.emit();
   }
 
-  public startCharacterRoute(
+  protected buildStandardRouteGraph(
     charId: RomanceCharacterId,
     slotKey: TimeSlotKey,
     roomId?: string
-  ): void {
+  ): {
+    rootId: string;
+    choices: VnBranchChoice[];
+    nodes: Record<string, VnDialogueNode>;
+  } | null {
     const char = ROMANCE_CHARACTERS.find((c) => c.id === charId);
-    if (!char) return;
+    if (!char) return null;
 
     const slot = char.schedule[slotKey];
     const effectiveRoom = roomId || slot.roomId;
     const aff = this.progress.affectionMap[charId] ?? 0;
+    const angryInfo = this.progress.angryCharacters?.[charId];
+    const jealousyPct = this.progress.jealousyMap?.[charId] ?? 0;
+    const activeAlias: AliasIdentityId = this.progress.activeAliasId ?? 'casual_student';
+    const caseLink = CASE_BOARD_LINKS.find((l) => l.charId === charId);
+    const hasCharClue =
+      Boolean(caseLink) &&
+      ((this.progress.unlockedDiaryClues ?? []).includes(caseLink!.clueId) ||
+        (this.progress.mysteryArc?.cluesFound ?? []).includes(caseLink!.clueId));
 
     // Special dual-character scene if Kaede & Yuna share afternoon or dorm/library banter
     const dualWithYuna =
       (charId === 'kaede_lit' && slotKey === 'afternoon') ||
       (charId === 'yuna_pixel' && slotKey === 'night');
 
+    const primaryExpression: EmotionAlias = angryInfo
+      ? 'angry'
+      : jealousyPct >= 45
+        ? 'sad'
+        : aff >= 75
+          ? 'happy'
+          : 'neutral';
+
     const sprites: VnStageSprite[] = dualWithYuna
       ? [
-          { characterId: 'kaede_lit', expression: 'neutral', position: 'left' },
-          { characterId: 'yuna_pixel', expression: 'happy', position: 'right' },
+          {
+            characterId: 'kaede_lit',
+            expression: this.progress.angryCharacters?.kaede_lit ? 'angry' : 'neutral',
+            position: 'left',
+          },
+          {
+            characterId: 'yuna_pixel',
+            expression: this.progress.angryCharacters?.yuna_pixel ? 'angry' : 'happy',
+            position: 'right',
+          },
         ]
-      : [{ characterId: char.id, expression: aff >= 75 ? 'happy' : 'neutral', position: 'right' }];
+      : [{ characterId: char.id, expression: primaryExpression, position: 'right' }];
 
     const giftChoices: VnBranchChoice[] = ROMANCE_GIFTS.filter(
       (g) => (this.progress.giftsInventory[g.id] ?? 0) > 0
@@ -462,84 +674,187 @@ export class VisualNovelRelationshipEngine {
       };
     });
 
-    const openerText =
-      charId === 'yuna_pixel'
-        ? slotKey === 'morning'
-          ? 'The delivery guy had a package for you. Sekalian aku bawakan kabar jadwal kampus hari ini, {playerName}!'
-          : `${slot.activity}. Kebetulan sekali kamu lewat sini, {playerName}!`
-        : charId === 'kaede_lit'
-          ? `Have you read The Brothers Karamazov? (${slot.activity})`
-          : `${slot.activity}. Senang bertemu denganmu di ${
-              ROMANCE_CAMPUS_SCHEMA.rooms.find((r) => r.id === effectiveRoom)?.name ?? effectiveRoom
-            }, {playerName}.`;
+    const apologyCost = angryInfo ? 25 + angryInfo.severity * 10 : 30;
+    const reconciliationChoices: VnBranchChoice[] =
+      angryInfo || jealousyPct >= 25
+        ? [
+            {
+              id: 'apology_gift_choice',
+              label: `HADIAH MAAF (-¢${apologyCost})`,
+              highlighted: true,
+              targetCharId: char.id,
+              actionType: 'apology_gift',
+              nextNodeId: `route_${char.id}_reconcile`,
+            },
+            {
+              id: 'peace_date_choice',
+              label: 'KENCAN DAMAI (-18⚡ · -¢45)',
+              highlighted: true,
+              targetCharId: char.id,
+              actionType: 'peace_date',
+              nextNodeId: `route_${char.id}_reconcile`,
+            },
+          ]
+        : [];
 
-    const nodeId = `route_${char.id}_root`;
-    this.dialogueGraph = {
-      [nodeId]: {
-        id: nodeId,
+    const aliasReaction =
+      activeAlias === 'stealth_operative'
+        ? slotKey === 'night'
+          ? 'Hoodie hitammu pas sekali untuk menyelinap malam ini—tapi hati-hati kalau terlihat pengawas.'
+          : 'Kenapa kamu pakai jaket serba gelap di jam terang begini? Orang-orang mulai melirik curiga!'
+        : activeAlias === 'formal_rep'
+          ? charId === 'kaede_lit' || charId === 'rina_romance'
+            ? 'Setelan resmimu kelihatan berwibawa—cocok saat berhadapan dengan Dewan Kampus.'
+            : 'Wah, rapi sekali hari ini! Lagi ada rapat dewan atau penyamaran?'
+          : charId === 'nadia_cafe' || charId === 'yuna_pixel'
+            ? 'Gaya santaimu bikin suasana di sini langsung terasa akrab.'
+            : '';
+
+    const characterLoreOpener: Record<RomanceCharacterId, string> = {
+      yuna_pixel:
+        slotKey === 'morning'
+          ? 'Kurir tadi meninggalkan paket tanpa pengirim di depan kamar. Ada peta sayap timur yang dicoret tinta merah—kamu lihat sendiri kemarin malam?'
+          : `Aku dengar suara langkah di koridor asrama lewat tengah malam. ${slot.activity}, tapi perasaanku bilang kita sedang diawasi.`,
+      kaede_lit:
+        `Dalam The Brothers Karamazov, rahasia selalu menemukan celahnya sendiri. ${slot.activity} — dan aku baru saja menemukan catatan lama Dewan Pengawas di antara rak sastra.`,
+      rina_romance:
+        `Lihat hasil jepretan gelap ini: ada lensa asing terpasang di sudut ruang klub yang tidak pernah masuk inventaris resmi! (${slot.activity})`,
+      nadia_cafe:
+        `Tamu berjas abu-abu itu datang lagi tadi malam dan membayar tunai untuk ruang belakang. Kopi pesananku masih hangat, {playerName}, mau dengar detailnya?`,
+      kaito_music:
+        `Mikrofon atap menangkap sinyal radio terenkripsi tepat jam 11 malam. Nada statiknya selalu berulang sebelum lampu observatorium dipadamkan.`,
+    };
+
+    const openerText = angryInfo
+      ? `Jangan mendekat dulu, {playerName}... Aku masih marah soal "${angryInfo.reason}". Kalau serius ingin berbaikan, buktikan sekarang!`
+      : jealousyPct >= 55
+        ? `Belakangan ini banyak gosip kedekatanmu di kampus, {playerName}... Jujur saja, aku jadi cemburu (${jealousyPct}%).`
+        : `${characterLoreOpener[charId]}${aliasReaction ? ` [${aliasReaction}]` : ''}`;
+
+    const riskyLabelByChar: Record<RomanceCharacterId, string> = {
+      yuna_pixel: 'CURIGA & TUDUH YUNA MENYEMBUNYIKAN PAKET (-6%)',
+      kaede_lit: 'DESAK & PAKSA BUKA BRANKAS MANUSKRIP (-6%)',
+      rina_romance: 'TUDUH RINA MEMASANG KAMERA ILEGAL (-7%)',
+      nadia_cafe: 'GERTAK & INTEROGASI TAMU KAFE (-6%)',
+      kaito_music: 'ABAIKAN & RAMPAS REKAMAN SINYAL (-6%)',
+    };
+
+    const warmLabelByChar: Record<RomanceCharacterId, string> = {
+      yuna_pixel: 'BAHAS PETA RAHASIA BERSAMA (+9%)',
+      kaede_lit: 'DISKUSI KARAMAZOV & ARSIP (+9%)',
+      rina_romance: 'ANALISIS LENSA & SUDUT KAMERA (+9%)',
+      nadia_cafe: 'BANTU SHIFT & TUKAR INFO KAFE (+9%)',
+      kaito_music: 'JAMMING AKORD & LACAK FREKUENSI (+9%)',
+    };
+
+    const clueChoice: VnBranchChoice[] =
+      hasCharClue && caseLink
+        ? [
+            {
+              id: `clue_link_${char.id}`,
+              label: `★ TAJUK PETUNJUK: ${caseLink.codename.toUpperCase()} (+12%)`,
+              highlighted: true,
+              affectionDelta: 12,
+              targetCharId: char.id,
+              unlockSecretRouteId: `secret_${caseLink.clueId}`,
+              nextNodeId: `route_${char.id}_clue_secret`,
+            },
+          ]
+        : [];
+
+    const choices: VnBranchChoice[] = [
+      ...reconciliationChoices,
+      ...clueChoice,
+      {
+        id: 'sweet_talk',
+        label: angryInfo ? 'COBA BUJUK HANGAT (+9%)' : warmLabelByChar[charId],
+        highlighted: !angryInfo && clueChoice.length === 0,
+        affectionDelta: 9,
+        targetCharId: char.id,
+        nextNodeId: `route_${char.id}_talk`,
+      },
+      {
+        id: 'tease_surprise',
+        label: 'GODAIN / KEJUTAN SPONTAN (+5%)',
+        affectionDelta: 5,
+        targetCharId: char.id,
+        nextNodeId: `route_${char.id}_surprised`,
+      },
+      {
+        id: 'high_risk_confront',
+        label: riskyLabelByChar[charId],
+        affectionDelta: -6,
+        targetCharId: char.id,
+        isRiskyOption: true,
+        nextNodeId: `route_${char.id}_risky`,
+      },
+      {
+        id: 'chat_quiz',
+        label: 'KUIS OBROLAN',
+        launchMiniGame: { mode: 'chat_quiz', charId: char.id },
+      },
+      {
+        id: 'cafe_memory',
+        label: 'MEMORI KAFE',
+        launchMiniGame: { mode: 'cafe_memory', charId: char.id },
+      },
+      ...giftChoices.slice(0, 2),
+      ...(aff >= 100
+        ? [
+            {
+              id: 'unlock_ending',
+              label: '★ BUKA ENDING CG',
+              highlighted: true,
+              targetCharId: char.id,
+              actionType: 'trigger_ending' as const,
+            },
+          ]
+        : []),
+    ];
+
+    const rootId = `route_${char.id}_root`;
+    const nodes: Record<string, VnDialogueNode> = {
+      [rootId]: {
+        id: rootId,
         speakerId: char.id,
         speakerName: char.name,
         roomId: effectiveRoom,
         sprites,
         text: openerText,
-        textColor: charId === 'kaede_lit' ? 'cyan' : 'white',
-        choices: [
-          {
-            id: 'sweet_talk',
-            label: 'NGOBROL HANGAT (+8%)',
-            highlighted: true,
-            affectionDelta: 8,
-            targetCharId: char.id,
-            nextNodeId: `route_${char.id}_talk`,
-          },
-          {
-            id: 'tease_surprise',
-            label: 'KEJUTAN SPONTAN (+5%)',
-            affectionDelta: 5,
-            targetCharId: char.id,
-            nextNodeId: `route_${char.id}_surprised`,
-          },
-          {
-            id: 'busy_excuse',
-            label: 'PAMIT SEBENTAR (-2%)',
-            affectionDelta: -2,
-            targetCharId: char.id,
-            nextNodeId: `route_${char.id}_sad`,
-          },
-          {
-            id: 'chat_quiz',
-            label: 'CHAT QUIZ',
-            launchMiniGame: { mode: 'chat_quiz', charId: char.id },
-          },
-          {
-            id: 'cafe_memory',
-            label: 'CAFE MEMORY',
-            launchMiniGame: { mode: 'cafe_memory', charId: char.id },
-          },
-          ...giftChoices.slice(0, 2),
-          ...(aff >= 100
-            ? [
-                {
-                  id: 'unlock_ending',
-                  label: '★ BUKA ENDING CG',
-                  highlighted: true,
-                  targetCharId: char.id,
-                  actionType: 'trigger_ending' as const,
-                },
-              ]
-            : []),
-        ],
+        textColor: angryInfo ? 'amber' : charId === 'kaede_lit' ? 'cyan' : 'white',
+        choices,
       },
       [`route_${char.id}_talk`]: {
         id: `route_${char.id}_talk`,
         speakerId: char.id,
         speakerName: char.name,
         roomId: effectiveRoom,
-        sprites: sprites.map((s) => ({ ...s, expression: 'happy' })),
-        text: `Obrolan bersamamu selalu membuat waktu terasa cepat berlalu, {playerName}. (+8% Afeksi · Total ${Math.min(
-          100,
-          aff + 8
-        )}%)`,
+        sprites: sprites.map((s) => ({ ...s, expression: angryInfo ? 'neutral' : 'happy' })),
+        text: `Obrolan mendalam bersamamu membuatku merasa tidak sendirian menghadapi tekanan kampus, {playerName}. (${
+          caseLink?.motive ?? 'Ikatan kepercayaan meningkat.'
+        })`,
+        nextNodeId: `route_${char.id}_followup`,
+      },
+      [`route_${char.id}_followup`]: {
+        id: `route_${char.id}_followup`,
+        speakerId: char.id,
+        speakerName: char.name,
+        roomId: effectiveRoom,
+        sprites: sprites.map((s) => ({ ...s, expression: 'senyum' })),
+        text: `Catatan untukmu, {playerName}: bila ingin menyelidiki ${
+          caseLink?.targetRoomLabel ?? 'ruang malam'
+        }, pakai penyamaran yang tepat dan perhatikan pantulan cahaya kamera.`,
+      },
+      [`route_${char.id}_clue_secret`]: {
+        id: `route_${char.id}_clue_secret`,
+        speakerId: char.id,
+        speakerName: char.name,
+        roomId: effectiveRoom,
+        sprites: sprites.map((s) => ({ ...s, expression: 'surprised' })),
+        text: `Jadi kamu sudah menemukan bukti ${caseLink?.codename ?? 'rahasia'}?! ${
+          caseLink?.connectionToMystery ?? ''
+        } Rahasia ini kupercayakan sepenuhnya padamu, {playerName}!`,
+        textColor: 'cyan',
       },
       [`route_${char.id}_surprised`]: {
         id: `route_${char.id}_surprised`,
@@ -547,15 +862,16 @@ export class VisualNovelRelationshipEngine {
         speakerName: char.name,
         roomId: effectiveRoom,
         sprites: sprites.map((s) => ({ ...s, expression: 'surprised' })),
-        text: `Eh?! Kamu serius baru saja bilang begitu, {playerName}? Aku sampai kaget mendengarnya! (+5% Afeksi)`,
+        text: `Eh?! Kamu serius baru saja bilang begitu, {playerName}? Di tengah situasi tegang ini kamu masih sempat bercanda!`,
       },
-      [`route_${char.id}_sad`]: {
-        id: `route_${char.id}_sad`,
+      [`route_${char.id}_risky`]: {
+        id: `route_${char.id}_risky`,
         speakerId: char.id,
         speakerName: char.name,
         roomId: effectiveRoom,
-        sprites: sprites.map((s) => ({ ...s, expression: 'sad' })),
-        text: `Oh... kamu sedang sibuk ya, {playerName}? Baiklah, jangan lupa luangkan waktu nanti ya.`,
+        sprites: sprites.map((s) => ({ ...s, expression: 'angry' })),
+        text: `Beraninya kamu menuduhku seperti itu, {playerName}?! Kalau terus memaksakan cara keras, gosip miring tentangmu akan langsung menyebar ke Campus Gazette!`,
+        textColor: 'amber',
       },
       [`route_${char.id}_after_gift`]: {
         id: `route_${char.id}_after_gift`,
@@ -565,8 +881,28 @@ export class VisualNovelRelationshipEngine {
         sprites: sprites.map((s) => ({ ...s, expression: 'happy' })),
         text: `Terima kasih atas hadiahnya, {playerName}! Aku akan menyimpannya baik-baik.`,
       },
+      [`route_${char.id}_reconcile`]: {
+        id: `route_${char.id}_reconcile`,
+        speakerId: char.id,
+        speakerName: char.name,
+        roomId: effectiveRoom,
+        sprites: sprites.map((s) => ({ ...s, expression: 'happy' })),
+        text: `Baiklah, {playerName}... aku menghargai usahamu untuk berbaikan. Jangan ulangi kesalahan itu lagi ya.`,
+      },
     };
-    this.activeNodeId = nodeId;
+
+    return { rootId, choices, nodes };
+  }
+
+  public startCharacterRoute(
+    charId: RomanceCharacterId,
+    slotKey: TimeSlotKey,
+    roomId?: string
+  ): void {
+    const built = this.buildStandardRouteGraph(charId, slotKey, roomId);
+    if (!built) return;
+    this.dialogueGraph = built.nodes;
+    this.activeNodeId = built.rootId;
     this.emit();
   }
 
@@ -594,42 +930,292 @@ export class VisualNovelRelationshipEngine {
     this.emit();
   }
 
-  public selectChoice(choiceId: string, slotKey: TimeSlotKey, activeRoomId: string): void {
+  public selectChoice(
+    choiceId: string,
+    slotKey: TimeSlotKey,
+    activeRoomId: string,
+    opts?: { forcedTimeout?: boolean }
+  ): void {
     if (!this.activeNodeId) return;
     const node = this.dialogueGraph[this.activeNodeId];
     const choice = node?.choices?.find((c) => c.id === choiceId);
     if (!choice) return;
 
+    if (!opts?.forcedTimeout && isChoiceLockedByRisk(choice, node.choices ?? [], this.progress)) {
+      this.callbacks.onToast?.(
+        'Opsi Aman Terkunci',
+        `Ketegangan tinggi mengunci opsi menenangkan (${this.progress.safeChoiceLockRemaining} giliran tersisa).`,
+        'warning'
+      );
+      return;
+    }
+
+    const emitChoiceLog = (
+      riskLevel: 'safe' | 'risky' | 'timeout',
+      affectionDelta: number,
+      suspicionDelta: number
+    ) => {
+      const charId = choice.targetCharId ?? node.speakerId ?? 'system';
+      const chName =
+        ROMANCE_CHARACTERS.find((c) => c.id === charId)?.name ??
+        node.speakerName ??
+        'Narasi';
+      this.callbacks.onChoiceLogged?.({
+        nodeId: node.id,
+        choiceId: choice.id,
+        choiceLabel: choice.label,
+        charId,
+        speakerName: chName,
+        roomId: node.roomId ?? activeRoomId,
+        riskLevel,
+        affectionDelta,
+        suspicionDelta,
+      });
+    };
+
     if (choice.actionType === 'confirm_name_yes') {
       this.setPlayerName(this.progress.playerName || 'Nita', true);
+      emitChoiceLog('safe', 0, 0);
     } else if (choice.actionType === 'confirm_name_no') {
       return;
     } else if (choice.actionType === 'open_gift_shop') {
+      emitChoiceLog('safe', 0, 0);
       this.activeNodeId = null;
       this.callbacks.onOpenGiftShop?.();
       this.emit();
       return;
     } else if (choice.actionType === 'rest_next_day') {
+      emitChoiceLog('safe', 0, 0);
       this.activeNodeId = null;
       this.callbacks.onRestNextDay?.();
       this.emit();
       return;
     } else if (choice.actionType === 'trigger_ending' && choice.targetCharId) {
+      emitChoiceLog('safe', 0, 0);
       const ch = ROMANCE_CHARACTERS.find((c) => c.id === choice.targetCharId);
       this.activeNodeId = null;
       if (ch) this.callbacks.onTriggerEnding?.(ch);
       this.emit();
       return;
+    } else if (choice.actionType === 'apology_gift' && choice.targetCharId) {
+      const res = applyApologyGift(this.progress, choice.targetCharId);
+      if (!res.ok) {
+        this.callbacks.onToast?.('Hadiah Maaf Gagal', res.message, 'warning');
+        this.emit();
+        return;
+      }
+      this.progress = res.nextProgress;
+      saveRomanceProgressDao(this.progress);
+      const chDef = ROMANCE_CHARACTERS.find((c) => c.id === choice.targetCharId);
+      this.lastChoiceFeedback = {
+        charId: choice.targetCharId,
+        charName: chDef?.name ?? choice.targetCharId,
+        delta: 10,
+        emotion: 'happy',
+        timestamp: Date.now(),
+      };
+      emitChoiceLog('safe', 10, 0);
+      this.callbacks.onToast?.('Rekonsiliasi Berhasil', res.message, 'success');
+      if (choice.nextNodeId && this.dialogueGraph[choice.nextNodeId]) {
+        this.activeNodeId = choice.nextNodeId;
+      } else {
+        this.activeNodeId = null;
+      }
+      this.emit();
+      return;
+    } else if (choice.actionType === 'peace_date' && choice.targetCharId) {
+      const res = applyPeaceDate(this.progress, choice.targetCharId);
+      if (!res.ok) {
+        this.callbacks.onToast?.('Kencan Damai Gagal', res.message, 'warning');
+        this.emit();
+        return;
+      }
+      this.progress = res.nextProgress;
+      saveRomanceProgressDao(this.progress);
+      const chDef = ROMANCE_CHARACTERS.find((c) => c.id === choice.targetCharId);
+      this.lastChoiceFeedback = {
+        charId: choice.targetCharId,
+        charName: chDef?.name ?? choice.targetCharId,
+        delta: 16,
+        emotion: 'happy',
+        timestamp: Date.now(),
+      };
+      emitChoiceLog('safe', 16, 0);
+      this.callbacks.onToast?.('Kencan Damai Berhasil', res.message, 'success');
+      if (choice.nextNodeId && this.dialogueGraph[choice.nextNodeId]) {
+        this.activeNodeId = choice.nextNodeId;
+      } else {
+        this.activeNodeId = null;
+      }
+      this.emit();
+      return;
+    } else if (
+      choice.actionType === 'resolve_consequence_pay' ||
+      choice.actionType === 'resolve_consequence_alibi' ||
+      choice.actionType === 'resolve_consequence_bail'
+    ) {
+      const method =
+        choice.actionType === 'resolve_consequence_pay'
+          ? 'pay_debt'
+          : choice.actionType === 'resolve_consequence_alibi'
+            ? 'alibi_scrub'
+            : 'bail_recovery';
+      const res = resolveConsequencePenalty(this.progress, method);
+      this.progress = res.nextProgress;
+      saveRomanceProgressDao(this.progress);
+      if (res.ok) {
+        emitChoiceLog('safe', 0, -10);
+      }
+      this.callbacks.onToast?.(
+        res.ok ? 'Pemulihan Darurat Berhasil' : 'Pemulihan Belum Cukup',
+        res.message,
+        res.ok ? 'success' : 'warning'
+      );
+      if (res.ok && choice.nextNodeId && this.dialogueGraph[choice.nextNodeId]) {
+        this.activeNodeId = choice.nextNodeId;
+      } else if (res.ok) {
+        this.activeNodeId = null;
+      }
+      this.emit();
+      return;
+    } else if (choice.actionType === 'complete_mystery_climax') {
+      const evaluated = evaluateMysteryArcProgress({
+        ...this.progress,
+        allowanceCoins: this.progress.allowanceCoins + 150,
+        campusReputation: Math.min(100, this.progress.campusReputation + 15),
+        mysteryArc: {
+          ...(this.progress.mysteryArc ?? {
+            currentChapter: 4,
+            cluesFound: [],
+            climaxUnlocked: true,
+            resolvedEnding: null,
+          }),
+          currentChapter: 4,
+          climaxUnlocked: true,
+          resolvedEnding: `Konspirasi Pengawas Kampus terbongkar oleh ${this.progress.playerName}!`,
+        },
+      }).nextProgress;
+      this.progress = evaluated;
+      saveRomanceProgressDao(this.progress);
+      emitChoiceLog('safe', 15, 0);
+      this.callbacks.onToast?.(
+        'Klimaks Misteri Kampus Selesai!',
+        'Semua kamera ilegal di Menara Observatorium disegel (+¢150 & +15 Reputasi).',
+        'success'
+      );
+      this.activeNodeId = choice.nextNodeId && this.dialogueGraph[choice.nextNodeId] ? choice.nextNodeId : null;
+      this.emit();
+      return;
+    } else if (choice.actionType === 'complete_prologue') {
+      this.progress = {
+        ...this.progress,
+        prologueCompleted: true,
+      };
+      saveRomanceProgressDao(this.progress);
+      emitChoiceLog('safe', 0, 0);
+      this.activeNodeId =
+        choice.nextNodeId && this.dialogueGraph[choice.nextNodeId] ? choice.nextNodeId : null;
+      this.callbacks.onToast?.(
+        'Prolog Selesai · Penyelidikan Dimulai',
+        'Cek Banner Tujuan di pojok layar atau buka Peta Kasus di Ponsel.',
+        'success'
+      );
+      this.emit();
+      return;
     } else if (choice.actionType === 'close_scene') {
+      emitChoiceLog('safe', 0, 0);
       this.activeNodeId = null;
       this.emit();
       return;
     }
 
+    if (choice.unlockSecretRouteId && choice.targetCharId) {
+      this.updateRelationshipAffinity(choice.targetCharId, this.progress.affectionMap[choice.targetCharId] ?? 0, {
+        note: `Membuka rute rahasia ${choice.unlockSecretRouteId}`,
+        secretRouteId: choice.unlockSecretRouteId,
+      });
+    }
+
     if (choice.giftId && choice.targetCharId) {
       this.giveGift(choice.targetCharId, choice.giftId, slotKey, activeRoomId);
-    } else if (typeof choice.affectionDelta === 'number' && choice.targetCharId) {
-      this.adjustAffection(choice.targetCharId, choice.affectionDelta, slotKey, activeRoomId);
+      emitChoiceLog('safe', this.lastChoiceFeedback?.delta ?? 15, 0);
+    } else if ((typeof choice.affectionDelta === 'number' || choice.isRiskyOption || opts?.forcedTimeout) && choice.targetCharId) {
+      const esc = applyDialogueRiskEscalation(
+        choice.targetCharId,
+        choice.label,
+        choice.affectionDelta ?? 0,
+        this.progress,
+        { isRiskyOption: choice.isRiskyOption, forcedTimeout: opts?.forcedTimeout }
+      );
+      this.progress = esc.nextProgress;
+
+      if (esc.riskAlert) {
+        this.callbacks.onToast?.('Risiko Dialog & Persona', esc.riskAlert, 'warning');
+      } else if (esc.safeLockNotice) {
+        this.callbacks.onToast?.('Ketegangan Meningkat', esc.safeLockNotice, 'warning');
+      }
+
+      if (esc.fxType) {
+        this.callbacks.onRiskFxTriggered?.(esc.fxType);
+      }
+
+      this.adjustAffection(
+        choice.targetCharId,
+        esc.effectiveDelta,
+        slotKey,
+        activeRoomId,
+        choice.label,
+        undefined,
+        true
+      );
+
+      emitChoiceLog(
+        opts?.forcedTimeout ? 'timeout' : esc.isRisky || isRiskyDialogueOption(choice) ? 'risky' : 'safe',
+        esc.effectiveDelta,
+        esc.suspicionDelta
+      );
+
+      if (esc.isRisky || esc.fxType || esc.effectiveDelta < 0) {
+        this.callbacks.onRiskFxTriggered?.(esc.fxType ?? 'tense_shutter');
+        const chName =
+          ROMANCE_CHARACTERS.find((c) => c.id === choice.targetCharId)?.name ??
+          choice.targetCharId;
+        this.progress = pushCampusGazetteEntry(this.progress, {
+          category: 'blunder',
+          headline: `KETEGANGAN SOSIAL: Adu Argumen dengan ${chName}`,
+          summary: `Mahasiswa mendengar perdebatan berisiko tinggi: "${choice.label}".`,
+          impactLabel: `Suspicion +${esc.suspicionDelta}% · Cemburu +${esc.jealousyDelta}%`,
+        });
+        saveRomanceProgressDao(this.progress);
+      } else if (choice.unlockSecretRouteId) {
+        const chName =
+          ROMANCE_CHARACTERS.find((c) => c.id === choice.targetCharId)?.name ??
+          choice.targetCharId;
+        this.progress = pushCampusGazetteEntry(this.progress, {
+          category: 'romance',
+          headline: `SEKUTU KASUS BARU: ${chName} Berbagi Rahasia Investigasi`,
+          summary: `Pendekatan petunjuk rahasia mempererat kepercayaan ${chName} terhadap penyelidikanmu.`,
+          impactLabel: 'Afeksi +12% · CaseMap Terhubung',
+        });
+        saveRomanceProgressDao(this.progress);
+      }
+
+      const threshCheck = checkDialogueRiskThresholds(this.progress);
+      if (threshCheck.alertMessage) {
+        this.progress = threshCheck.nextProgress;
+        saveRomanceProgressDao(this.progress);
+        this.callbacks.onToast?.('DARURAT KAMPUS', threshCheck.alertMessage, 'warning');
+      }
+    } else {
+      if (!isRiskyDialogueOption(choice) && (this.progress.safeChoiceLockRemaining ?? 0) > 0) {
+        this.progress = decrementSafeChoiceLock(this.progress);
+        saveRomanceProgressDao(this.progress);
+      }
+      emitChoiceLog(
+        opts?.forcedTimeout ? 'timeout' : isRiskyDialogueOption(choice) ? 'risky' : 'safe',
+        choice.affectionDelta ?? 0,
+        0
+      );
     }
 
     if (choice.launchMiniGame) {
@@ -645,6 +1231,33 @@ export class VisualNovelRelationshipEngine {
       this.activeNodeId = null;
     }
     this.emit();
+  }
+
+  public setActiveAliasId(aliasId: AliasIdentityId): void {
+    this.progress = {
+      ...this.progress,
+      activeAliasId: aliasId,
+    };
+    saveRomanceProgressDao(this.progress);
+    this.emit();
+  }
+
+  public triggerStressTimeoutChoice(slotKey: TimeSlotKey, activeRoomId: string): void {
+    if (!this.activeNodeId) return;
+    const node = this.dialogueGraph[this.activeNodeId];
+    if (!node?.choices || node.choices.length === 0) return;
+
+    const riskyChoice =
+      node.choices.find((c) => isRiskyDialogueOption(c)) ??
+      node.choices[node.choices.length - 1];
+
+    this.callbacks.onToast?.(
+      'Waktu Stress Habis!',
+      `Tekanan mental memaksa pilihan berisiko: "${riskyChoice.label}"`,
+      'warning'
+    );
+    this.callbacks.onRiskFxTriggered?.('tense_shutter');
+    this.selectChoice(riskyChoice.id, slotKey, activeRoomId, { forcedTimeout: true });
   }
 
   protected recordInteraction(
@@ -685,6 +1298,42 @@ export class VisualNovelRelationshipEngine {
     };
   }
 
+  protected updateRelationshipAffinity(
+    charId: RomanceCharacterId,
+    nextAffection: number,
+    opts?: { note?: string; isGift?: boolean; secretRouteId?: string }
+  ): void {
+    const baseMap =
+      this.progress.relationshipAffinity ?? createDefaultRelationshipAffinity(this.progress.affectionMap);
+    const existing = baseMap[charId] ?? {
+      intimacyTier: computeAffinityTier(nextAffection),
+      memoryNotes: [],
+      unlockedSecretRoutes: [],
+      totalInteractions: 0,
+      giftCount: 0,
+    };
+    const nextNotes = opts?.note
+      ? [opts.note, ...existing.memoryNotes.filter((n) => n !== opts.note)].slice(0, 8)
+      : existing.memoryNotes;
+    const nextSecrets = opts?.secretRouteId
+      ? Array.from(new Set([...existing.unlockedSecretRoutes, opts.secretRouteId])).slice(0, 6)
+      : existing.unlockedSecretRoutes;
+
+    this.progress = {
+      ...this.progress,
+      relationshipAffinity: {
+        ...baseMap,
+        [charId]: {
+          intimacyTier: computeAffinityTier(nextAffection),
+          memoryNotes: nextNotes,
+          unlockedSecretRoutes: nextSecrets,
+          totalInteractions: existing.totalInteractions + (opts?.secretRouteId ? 0 : 1),
+          giftCount: existing.giftCount + (opts?.isGift ? 1 : 0),
+        },
+      },
+    };
+  }
+
   public adjustAffection(
     charId: RomanceCharacterId,
     delta: number,
@@ -697,10 +1346,23 @@ export class VisualNovelRelationshipEngine {
       choiceLabel?: string;
       roomId?: string;
       branchFlag?: string;
-    }
+    },
+    skipRiskStatBump = false
   ): number {
     const prev = this.progress.affectionMap[charId] ?? 0;
-    const nextVal = Math.max(0, Math.min(100, prev + delta));
+    const alias = this.progress.activeAliasId ?? 'casual_student';
+    let aliasBonus = 0;
+    if (delta > 0) {
+      if (alias === 'casual_student' && (activeRoomId === 'campus_cafe' || activeRoomId === 'campus_park' || activeRoomId === 'campus_dorm')) {
+        aliasBonus = 2;
+      } else if (alias === 'formal_rep' && (charId === 'kaede_lit' || charId === 'rina_romance' || activeRoomId === 'campus_library')) {
+        aliasBonus = 3;
+      } else if (alias === 'stealth_operative' && slotKey !== 'night') {
+        aliasBonus = -2;
+      }
+    }
+    const effectiveDelta = delta + aliasBonus;
+    const nextVal = Math.max(0, Math.min(100, prev + effectiveDelta));
     const charDef = ROMANCE_CHARACTERS.find((c) => c.id === charId);
     const inferredEmotion: EmotionKey =
       delta >= 8
@@ -723,6 +1385,45 @@ export class VisualNovelRelationshipEngine {
       ...this.progress,
       affectionMap: { ...this.progress.affectionMap, [charId]: nextVal },
     };
+    this.updateRelationshipAffinity(charId, nextVal, {
+      note: delta !== 0 ? `${actionLabel} (${delta >= 0 ? `+${delta}` : delta}% pada Hari #${this.progress.dayCount})` : undefined,
+    });
+    if (delta > 0) {
+      const jealRes = evaluateJealousyAndGossip(this.progress, charId);
+      this.progress = jealRes.nextProgress;
+      if (jealRes.gossipAlert) {
+        this.callbacks.onToast?.('Gosip & Kecemburuan Kampus', jealRes.gossipAlert, 'warning');
+      }
+    } else if (delta < 0) {
+      const curAngry = this.progress.angryCharacters ?? {};
+      const nextAngry = {
+        ...curAngry,
+        [charId]: {
+          charId,
+          reason: 'Jawaban dialog menyinggung atau kurang peka',
+          triggeredDay: this.progress.dayCount,
+          apologyGiftNeeded: 'sakura_bouquet',
+        },
+      };
+      const nextExposure = skipRiskStatBump
+        ? this.progress.exposureRate ?? 0
+        : Math.min(100, (this.progress.exposureRate ?? 0) + 8);
+      const nextJealousy = { ...(this.progress.jealousyMap ?? {}) };
+      if (!skipRiskStatBump) {
+        nextJealousy[charId] = Math.min(100, (nextJealousy[charId] ?? 0) + 25);
+      }
+      this.progress = {
+        ...this.progress,
+        angryCharacters: nextAngry,
+        exposureRate: nextExposure,
+        jealousyMap: nextJealousy,
+      };
+      this.callbacks.onToast?.(
+        'Kecurigaan & Tersinggung',
+        `${charDef?.name ?? charId} tersinggung oleh pilihan katamu! Kecurigaan kampus meningkat (${delta}%).`,
+        'warning'
+      );
+    }
     this.recordInteraction(charId, slotKey, actionLabel, delta, nextVal, {
       entryType: 'dialogue_choice',
       roomId: activeRoomId,
@@ -765,6 +1466,19 @@ export class VisualNovelRelationshipEngine {
       },
       completedDateQuests: nextQuests,
     };
+    this.lastChoiceFeedback = {
+      charId,
+      charName: charDef.name,
+      delta: gain,
+      emotion: 'happy',
+      timestamp: Date.now(),
+    };
+    this.updateRelationshipAffinity(charId, nextAff, {
+      isGift: true,
+      note: `Memberikan ${giftDef.name}${isFav ? ' (Favorit!)' : ''} pada Hari #${this.progress.dayCount}.`,
+    });
+    const jealRes = evaluateJealousyAndGossip(this.progress, charId);
+    this.progress = jealRes.nextProgress;
     this.recordInteraction(
       charId,
       slotKey,
@@ -783,6 +1497,9 @@ export class VisualNovelRelationshipEngine {
       `${giftDef.name} diterima (${isFav ? '+25%' : '+12%'} Afeksi · Total ${nextAff}%).`,
       'success'
     );
+    if (jealRes.gossipAlert) {
+      this.callbacks.onToast?.('Gosip & Kecemburuan Kampus', jealRes.gossipAlert, 'warning');
+    }
     this.evaluateAffectionEvents(slotKey, activeRoomId);
     this.emit();
     return { isFav, nextAff };
@@ -807,6 +1524,13 @@ export class VisualNovelRelationshipEngine {
       affectionMap: { ...this.progress.affectionMap, [result.characterId]: nextAff },
       completedDateQuests: nextQuests,
     };
+    this.updateRelationshipAffinity(result.characterId, nextAff, {
+      note: `${result.mode === 'cafe_memory' ? 'Cafe Memory' : 'Chat Quiz'} (${result.passed ? 'Menang' : 'Selesai'}) pada Hari #${this.progress.dayCount}.`,
+    });
+    const jealRes = result.affectionGain > 0
+      ? evaluateJealousyAndGossip(this.progress, result.characterId)
+      : { nextProgress: this.progress, gossipAlert: null };
+    this.progress = jealRes.nextProgress;
     this.recordInteraction(
       result.characterId,
       slotKey,
@@ -825,6 +1549,9 @@ export class VisualNovelRelationshipEngine {
       result.summaryText,
       result.passed ? 'success' : 'info'
     );
+    if (jealRes.gossipAlert) {
+      this.callbacks.onToast?.('Gosip & Kecemburuan Kampus', jealRes.gossipAlert, 'warning');
+    }
     this.evaluateAffectionEvents(slotKey, activeRoomId);
     this.emit();
     return this.getProgress();
@@ -945,6 +1672,154 @@ export class VisualNovelRelationshipEngine {
     } catch {
       return { ok: false, error: 'Berkas JSON tidak dapat dibaca atau format rusak.' };
     }
+  }
+
+  public startConsequenceScene(type: EmergencyPenaltyType, reasonDetail?: string): void {
+    const speakerId: RomanceCharacterId =
+      type === 'rent_overdue' ? 'yuna_pixel' : type === 'heat_raid' ? 'rina_romance' : 'kaede_lit';
+    const speakerName =
+      type === 'rent_overdue' ? 'Yuna' : type === 'heat_raid' ? 'Rina' : 'Kaede';
+    const roomId = type === 'rent_overdue' ? 'campus_dorm' : type === 'heat_raid' ? 'campus_park' : 'campus_library';
+    const headline =
+      type === 'rent_overdue'
+        ? `Pemilik asrama menyegel akses sayap atas & toko karena sewa melewati tenggat! ${reasonDetail ?? ''}`
+        : type === 'heat_raid'
+          ? `HEAT MENCAPAI 100%! Dewan keamanan kampus memeriksa kamera dan membekukan portal CampusTube sementara! ${reasonDetail ?? ''}`
+          : `Kamu tertangkap patroli saat menyusup malam! Koin denda disita dan akses ruangan dikunci sementara. ${reasonDetail ?? ''}`;
+
+    this.dialogueGraph = {
+      conseq_root: {
+        id: 'conseq_root',
+        speakerId,
+        speakerName,
+        roomId,
+        sprites: [{ characterId: speakerId, expression: 'surprised', position: 'right' }],
+        text: `{playerName}, situasi darurat! ${headline}`,
+        textColor: 'amber',
+        choices: [
+          {
+            id: 'conseq_pay',
+            label: type === 'rent_overdue' ? `LUNASI SEWA (¢${this.progress.rentState.rentAmount})` : 'BAYAR DENDA PEMULIHAN (¢35)',
+            highlighted: true,
+            actionType: 'resolve_consequence_pay',
+            nextNodeId: 'conseq_recovered',
+          },
+          {
+            id: 'conseq_alibi',
+            label: 'SUSUN ALIBI PEMULIHAN (-18⚡ Stamina)',
+            actionType: 'resolve_consequence_alibi',
+            nextNodeId: 'conseq_recovered',
+          },
+          {
+            id: 'conseq_bail',
+            label: 'SURAT PERNYATAAN (-15⚡ Stamina)',
+            actionType: 'resolve_consequence_bail',
+            nextNodeId: 'conseq_recovered',
+          },
+          {
+            id: 'conseq_later',
+            label: 'SELESAIKAN NANTI LEWAT PONSEL',
+            actionType: 'close_scene',
+          },
+        ],
+      },
+      conseq_recovered: {
+        id: 'conseq_recovered',
+        speakerId,
+        speakerName,
+        roomId,
+        sprites: [{ characterId: speakerId, expression: 'happy', position: 'right' }],
+        text: 'Syukurlah, {playerName}! Segel akses sudah dicabut. Pastikan jaga Heat dan tenggat sewa ke depannya ya.',
+      },
+    };
+    this.activeNodeId = 'conseq_root';
+    this.emit();
+  }
+
+  public startMysteryChapterScene(chapter: 1 | 2 | 3 | 4): void {
+    const chDef = MYSTERY_CHAPTERS.find((c) => c.chapter === chapter) ?? MYSTERY_CHAPTERS[0];
+    if (chapter === 4) {
+      const ally =
+        ROMANCE_CHARACTERS.find((c) => (this.progress.affectionMap[c.id] ?? 0) >= 55) ??
+        ROMANCE_CHARACTERS[0];
+      this.dialogueGraph = {
+        climax_1: {
+          id: 'climax_1',
+          speakerId: ally.id,
+          speakerName: ally.name,
+          roomId: 'campus_observatory',
+          sprites: [
+            { characterId: ally.id, expression: 'surprised', position: 'left' },
+            { characterId: 'kaito_music', expression: 'neutral', position: 'right' },
+          ],
+          text: `{playerName}, semua ${this.progress.mysteryArc?.cluesFound.length ?? 0} bukti foto dan catatan harian mengarah ke pemancar rahasia di Menara Observatorium!`,
+          textColor: 'cyan',
+          nextNodeId: 'climax_2',
+        },
+        climax_2: {
+          id: 'climax_2',
+          speakerId: ally.id,
+          speakerName: ally.name,
+          roomId: 'campus_observatory',
+          sprites: [{ characterId: ally.id, expression: 'happy', position: 'center' }],
+          text: 'Dengan kepercayaan penuh di antara kita, saatnya membongkar jaringan pengawas gelap kampus dan mempublikasikan kebenaran di CampusTube!',
+          choices: [
+            {
+              id: 'climax_finish',
+              label: '★ PUBLIKASIKAN BUKTI & TUTUP MISTERI KAMPUS (+¢150)',
+              highlighted: true,
+              actionType: 'complete_mystery_climax',
+              nextNodeId: 'climax_done',
+            },
+            {
+              id: 'climax_wait',
+              label: 'TUNDA DULU',
+              actionType: 'close_scene',
+            },
+          ],
+        },
+        climax_done: {
+          id: 'climax_done',
+          speakerId: ally.id,
+          speakerName: ally.name,
+          roomId: 'campus_observatory',
+          sprites: [{ characterId: ally.id, expression: 'happy', position: 'center' }],
+          text: 'Kita berhasil, {playerName}! Dewan kampus membekukan pengawas gelap itu, dan namamu kini menjadi legenda fotografer kebenaran kampus.',
+        },
+      };
+      this.activeNodeId = 'climax_1';
+      this.emit();
+      return;
+    }
+
+    const speakerMap: Record<number, RomanceCharacterId> = {
+      1: 'yuna_pixel',
+      2: 'rina_romance',
+      3: 'kaede_lit',
+    };
+    const sid = speakerMap[chapter] ?? 'yuna_pixel';
+    const sChar = ROMANCE_CHARACTERS.find((c) => c.id === sid) ?? ROMANCE_CHARACTERS[0];
+    this.dialogueGraph = {
+      [`myst_${chapter}`]: {
+        id: `myst_${chapter}`,
+        speakerId: sChar.id,
+        speakerName: sChar.name,
+        roomId: chapter === 1 ? 'campus_dorm' : chapter === 2 ? 'campus_park' : 'campus_library',
+        sprites: [{ characterId: sChar.id, expression: 'surprised', position: 'right' }],
+        text: `${chDef.title} — ${chDef.summary} (Petunjuk terkumpul: ${this.progress.mysteryArc?.cluesFound.length ?? 1}/${chDef.requiredClues}).`,
+        textColor: 'cyan',
+        choices: [
+          {
+            id: 'myst_ack',
+            label: 'CATAT DI JURNAL MISTERI',
+            highlighted: true,
+            actionType: 'close_scene',
+          },
+        ],
+      },
+    };
+    this.activeNodeId = `myst_${chapter}`;
+    this.emit();
   }
 
   protected emit(): void {

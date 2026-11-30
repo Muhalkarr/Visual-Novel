@@ -1,0 +1,125 @@
+{
+  "entities": {
+    "CloudSaveSlot": {
+      "title": "CloudSaveSlot",
+      "description": "Synchronized player progress, CampusTube photo metadata, and 2D world coordinates for cross-device Android & Web persistence.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "slotId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Cloud save slot identifier."
+        },
+        "deviceLabel": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Human-readable label of the device that last wrote this slot."
+        },
+        "schemaVersion": {
+          "type": "number",
+          "description": "Schema version integer for forward-compatible migrations."
+        },
+        "activeRoomId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Current room ID in the 2D stealth and campus world."
+        },
+        "playerX": {
+          "type": "number",
+          "description": "Player X world coordinate."
+        },
+        "playerY": {
+          "type": "number",
+          "description": "Player Y world coordinate."
+        },
+        "dayCount": {
+          "type": "number",
+          "description": "Current simulation day count."
+        },
+        "stamina": {
+          "type": "number",
+          "description": "Player stamina (0-100)."
+        },
+        "allowanceCoins": {
+          "type": "number",
+          "description": "CampusTube & allowance coins balance."
+        },
+        "campusReputation": {
+          "type": "number",
+          "description": "Campus reputation score (0-100)."
+        },
+        "alibiHeatRisk": {
+          "type": "number",
+          "description": "Suspicion heat risk score (0-100)."
+        },
+        "totalCampusTubeViews": {
+          "type": "number",
+          "description": "Cumulative CampusTube views."
+        },
+        "exposureRate": {
+          "type": "number",
+          "description": "CampusTube exposure percentage (0-100)."
+        },
+        "clientUpdatedAtMs": {
+          "type": "number",
+          "description": "Client epoch milliseconds timestamp used for manual conflict detection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cloud save slot was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the cloud save slot was last updated."
+        },
+        "progressMap": {
+          "type": "object",
+          "description": "Native Firestore Map of RomanceProgressDao state excluding heavy thumbnail blobs."
+        },
+        "photos": {
+          "type": "array",
+          "description": "Bounded list (max 40) of lightweight CampusTube photo metadata entries."
+        }
+      },
+      "required": [
+        "userId",
+        "slotId",
+        "deviceLabel",
+        "schemaVersion",
+        "activeRoomId",
+        "playerX",
+        "playerY",
+        "dayCount",
+        "stamina",
+        "allowanceCoins",
+        "campusReputation",
+        "alibiHeatRisk",
+        "totalCampusTubeViews",
+        "exposureRate",
+        "clientUpdatedAtMs",
+        "createdAt",
+        "updatedAt",
+        "progressMap",
+        "photos"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/cloudSaves/{slotId}": {
+      "schema": {
+        "$ref": "#/entities/CloudSaveSlot"
+      },
+      "description": "Per-user cloud save documents containing gameplay progress, player coordinates, and CampusTube photo metadata."
+    }
+  }
+}

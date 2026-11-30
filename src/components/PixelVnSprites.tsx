@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { RomanceCharacterId, ShaderMode } from '../types/studioGameSchema';
+import { RomanceCharacterId, ShaderMode, WeatherCondition } from '../types/studioGameSchema';
 import {
   EmotionAlias,
   normalizeEmotionKey,
@@ -271,6 +271,7 @@ export const PixelCharacterSprite: React.FC<PixelCharacterSpriteProps> = ({
 interface ManagedPixelPortraitProps {
   characterId: RomanceCharacterId;
   expression?: EmotionAlias;
+  highAffinity?: boolean;
   assetUrl?: string;
   alt?: string;
   className?: string;
@@ -279,41 +280,64 @@ interface ManagedPixelPortraitProps {
 export const ManagedPixelPortrait: React.FC<ManagedPixelPortraitProps> = ({
   characterId,
   expression = 'neutral',
+  highAffinity = false,
   assetUrl,
   alt,
   className = '',
 }) => {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const emotion = normalizeEmotionKey(expression);
   const resolvedUrl = assetUrl || resolvePortraitAssetUrl(characterId, expression);
-
-  if (failedUrl === resolvedUrl) {
-    return (
-      <PixelCharacterSprite
-        characterId={characterId}
-        expression={expression}
-        className={className}
-      />
-    );
-  }
+  const isWarm = highAffinity || emotion === 'happy';
 
   return (
-    <img
-      src={resolvedUrl}
-      alt={alt ?? `${characterId} ${normalizeEmotionKey(expression)} portrait`}
-      referrerPolicy="no-referrer"
-      onError={() => setFailedUrl(resolvedUrl)}
-      className={`pixelated select-none object-contain ${className}`}
-      style={{
-        filter:
-          'drop-shadow(2px 0 0 #ffffff) drop-shadow(-2px 0 0 #ffffff) drop-shadow(0 -2px 0 #ffffff)',
-      }}
-    />
+    <div
+      className={`relative inline-flex items-end justify-center h-full transition-all duration-200 ease-out ${
+        emotion === 'happy'
+          ? '-translate-y-0.5 scale-[1.015]'
+          : emotion === 'surprised'
+            ? '-translate-y-1 scale-[1.02]'
+            : emotion === 'angry'
+              ? 'scale-[1.01]'
+              : ''
+      }`}
+    >
+      {failedUrl === resolvedUrl ? (
+        <PixelCharacterSprite
+          characterId={characterId}
+          expression={expression}
+          className={`${className} transition-opacity duration-200 ease-out`}
+        />
+      ) : (
+        <img
+          src={resolvedUrl}
+          alt={alt ?? `${characterId} ${emotion} portrait`}
+          referrerPolicy="no-referrer"
+          onError={() => setFailedUrl(resolvedUrl)}
+          className={`pixelated select-none object-contain transition-opacity duration-200 ease-out ${className}`}
+          style={{
+            filter: isWarm
+              ? 'drop-shadow(2px 0 0 #ffffff) drop-shadow(-2px 0 0 #ffffff) drop-shadow(0 -2px 0 #ffffff) drop-shadow(0 0 8px rgba(251, 113, 133, 0.35))'
+              : 'drop-shadow(2px 0 0 #ffffff) drop-shadow(-2px 0 0 #ffffff) drop-shadow(0 -2px 0 #ffffff)',
+          }}
+        />
+      )}
+      {highAffinity && (
+        <span
+          className="pointer-events-none absolute top-2 right-1 font-pixel text-[11px] text-rose-300 drop-shadow"
+          aria-hidden="true"
+        >
+          ♥
+        </span>
+      )}
+    </div>
   );
 };
 
 interface PixelSceneBackdropProps {
   roomId: string;
   slotKey: TimeSlotKey;
+  weather?: WeatherCondition;
   shaderEnabled: boolean;
   shaderMode: ShaderMode;
   vfxEnabled: boolean;
@@ -322,6 +346,7 @@ interface PixelSceneBackdropProps {
 export const PixelSceneBackdrop: React.FC<PixelSceneBackdropProps> = ({
   roomId,
   slotKey,
+  weather = 'clear',
   shaderEnabled,
   shaderMode,
   vfxEnabled,
@@ -517,7 +542,50 @@ export const PixelSceneBackdrop: React.FC<PixelSceneBackdropProps> = ({
             />
           </g>
         )}
+
+        {/* Dynamic Weather Pixel Layers (Rain / Fog) */}
+        {weather === 'rain' && (
+          <g opacity="0.65">
+            <rect x="0" y="0" width="320" height="128" fill="#0f172a" opacity="0.28" />
+            {[16, 44, 72, 102, 134, 166, 198, 228, 260, 294].map((x, idx) => (
+              <g key={x}>
+                <rect x={x} y={(idx * 17) % 70} width="1" height="9" fill="#7dd3fc" />
+                <rect x={x - 6} y={((idx * 23 + 38) % 90) + 12} width="1" height="10" fill="#bae6fd" />
+                <rect x={x + 8} y={((idx * 19 + 64) % 95) + 8} width="1" height="8" fill="#38bdf8" />
+              </g>
+            ))}
+          </g>
+        )}
+
+        {weather === 'fog' && (
+          <g>
+            <rect x="0" y="0" width="320" height="128" fill="#cbd5e1" opacity="0.16" />
+            <rect x="0" y="54" width="320" height="18" fill="#e2e8f0" opacity="0.18" />
+            <rect x="18" y="76" width="190" height="14" fill="#f1f5f9" opacity="0.2" />
+            <rect x="118" y="92" width="202" height="18" fill="#e2e8f0" opacity="0.22" />
+            <rect x="0" y="108" width="320" height="20" fill="#cbd5e1" opacity="0.24" />
+          </g>
+        )}
       </svg>
+
+      {weather === 'rain' && (
+        <div
+          className="absolute inset-0 pointer-events-none animate-pulse"
+          style={{
+            background:
+              'linear-gradient(180deg, rgba(14,116,144,0.2) 0%, rgba(15,23,42,0.28) 100%)',
+          }}
+        />
+      )}
+      {weather === 'fog' && (
+        <div
+          className="absolute inset-0 pointer-events-none transition-opacity duration-500"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 60%, rgba(226,232,240,0.18) 0%, rgba(100,116,139,0.34) 100%)',
+          }}
+        />
+      )}
 
       {/* Studio Shader Overlay */}
       {shaderEnabled && shaderMode === 'night_vision' && (

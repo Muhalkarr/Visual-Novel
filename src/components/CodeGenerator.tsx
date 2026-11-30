@@ -42,7 +42,8 @@ import {
   ShieldAlert,
   Eye,
   Clock,
-  GitFork
+  GitFork,
+  Crown,
 } from 'lucide-react';
 import { codeFiles, CodeFile } from '../data/codeTemplates';
 import { NpcFsmGenerator } from './NpcFsmGenerator';
@@ -88,6 +89,10 @@ import { DialogueNodeEditor } from './DialogueNodeEditor';
 import { InputProfileSchemaGenerator } from './InputProfileSchemaGenerator';
 import { AutomatedBalanceRunnerGenerator } from './AutomatedBalanceRunnerGenerator';
 import { FlutterFlameBundleExporter } from './FlutterFlameBundleExporter';
+import { SkillTreeFlameGenerator } from './SkillTreeFlameGenerator';
+import { RiverpodStatsHudGenerator } from './RiverpodStatsHudGenerator';
+import { VipRentWeatherFlameGenerator } from './VipRentWeatherFlameGenerator';
+import { CampusTubeAndSystemsGenerator } from './CampusTubeAndSystemsGenerator';
 
 interface CodeGeneratorProps {
   initialFileId?: string;
@@ -460,6 +465,34 @@ export const CodeGenerator: React.FC<CodeGeneratorProps> = ({ initialFileId }) =
           <FolderArchive className="w-3.5 h-3.5" />
           <span>Flutter ZIP Exporter</span>
         </a>
+        <a
+          href="#skill-tree-flame-generator"
+          className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+        >
+          <GitBranch className="w-3.5 h-3.5" />
+          <span>Pohon Skill Lockpick &amp; Stealth</span>
+        </a>
+        <a
+          href="#riverpod-stats-hud-generator"
+          className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+        >
+          <Activity className="w-3.5 h-3.5" />
+          <span>Riverpod Stats &amp; HUD</span>
+        </a>
+        <a
+          href="#vip-rent-weather-generator"
+          className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+        >
+          <Crown className="w-3.5 h-3.5" />
+          <span>Sewa VIP &amp; Cuaca Flame</span>
+        </a>
+        <a
+          href="#campustube-rumor-camera-generator"
+          className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+        >
+          <Trophy className="w-3.5 h-3.5" />
+          <span>CampusTube, Rumor &amp; REC Dart</span>
+        </a>
       </div>
 
       {/* Main Split Layout: File Sidebar + Code Viewer */}
@@ -739,6 +772,18 @@ export const CodeGenerator: React.FC<CodeGeneratorProps> = ({ initialFileId }) =
       <div id="bundle-exporter">
         <FlutterFlameBundleExporter />
       </div>
+
+      {/* New Section: Interactive Lockpicking & Stealth Skill Tree + Flame Generator */}
+      <SkillTreeFlameGenerator />
+
+      {/* New Section: Riverpod Student Stats StateNotifier & HUD Level-Up Generator */}
+      <RiverpodStatsHudGenerator />
+
+      {/* New Section: 4-Tier VIP Rent Countdown & Weather/Blackout Flame System Generator */}
+      <VipRentWeatherFlameGenerator />
+
+      {/* New Section: CampusTube Riverpod Leaderboard, Night Rumor Engine, Jogging/Patrol Combat & REC Camera Flame */}
+      <CampusTubeAndSystemsGenerator />
     </div>
   );
 };

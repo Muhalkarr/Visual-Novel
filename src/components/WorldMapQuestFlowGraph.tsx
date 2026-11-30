@@ -155,6 +155,7 @@ export const WorldMapQuestFlowGraph: React.FC<WorldMapQuestFlowGraphProps> = ({
       rooms: schema.rooms.map((r) => ({ id: r.id, name: r.name })),
       levelConnectivity: schema.connections,
       npcInitialStates: schema.npcInitialStates,
+      characterAffinity: schema.characterAffinity ?? {},
       quests: schema.quests.map((q) => ({
         id: q.id,
         title: q.title,

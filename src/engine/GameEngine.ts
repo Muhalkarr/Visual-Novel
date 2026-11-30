@@ -13,12 +13,23 @@ import {
   CapturedReplayFrame,
   CapturedReplaySession,
   GuardFsmState,
+  loadStoredReplaySessions,
 } from '../types/replaySession';
+import {
+  NpcPersonaType,
+  assignDefaultGuardPersona,
+  getNpcPersonaProfile,
+  loadNpcPersonaOverrides,
+  saveNpcPersonaOverrides,
+} from './NpcPersonaManager';
 import {
   AgentProgressionDao,
   CHAPTER_2_WORLD_SCHEMA,
   DailyChallengeConfig,
+  EmergencyPenaltyType,
   LevelRoomDef,
+  NIGHT_INFILTRATION_TARGETS,
+  NIGHT_INFILTRATION_WORLD_SCHEMA,
   NpcTargetState,
   ROMANCE_CAMPUS_SCHEMA,
   ROMANCE_CHARACTERS,
@@ -31,17 +42,32 @@ import {
   SaveDaoSchema,
   SerializableInventoryItem,
   StudioModulePrefs,
+  VANTAGE_SPOTS_CATALOG,
+  WeatherCondition,
   WorldQuestSchema,
   loadRomanceProgressDao,
   saveRomanceProgressDao,
 } from '../types/studioGameSchema';
 import { MiniGameResult } from './MiniGameModule';
 import {
+  DynamicEnvironmentState,
+  applyDeployHiddenCamera,
+  applyDiscoverVantageSpot,
+  applyEmergencyConsequence,
+  applyTieredAffectionPenalty,
+  computeSlotWeather,
   evaluateDayAdvanceRentState,
   getCameraEffectiveSpecs,
+  getEnvironmentModifiers,
   getEffectiveStudentStats,
+  getWorkshopEffectiveBonuses,
   recordCapturedNightMedia,
 } from './RecLifeCycleManager';
+import {
+  pushCampusGazetteEntry,
+  tryUnlockMemoryFragmentForContext,
+} from './MemoryFragmentsCatalog';
+import { AliasIdentityId } from '../types/studioGameSchema';
 
 export type GamePhase =
   | 'TITLE_MENU'
@@ -52,7 +78,12 @@ export type GamePhase =
   | 'VICTORY'
   | 'GAME_OVER';
 
-export type MissionMode = 'romance_vn' | 'chapter_1' | 'chapter_2' | 'daily_challenge';
+export type MissionMode =
+  | 'romance_vn'
+  | 'night_infiltration'
+  | 'chapter_1'
+  | 'chapter_2'
+  | 'daily_challenge';
 
 export function getScheduleSlotKey(
   timeMinutes: number
@@ -87,6 +118,8 @@ export interface GuardEntity {
   stunTimer: number;
   investigateTarget: { x: number; y: number } | null;
   investigateTimer: number;
+  persona?: NpcPersonaType;
+  pauseTimer?: number;
 }
 
 export interface BossDroneEntity {
@@ -156,6 +189,25 @@ export interface SmokeCloud {
   ttl: number;
 }
 
+export interface HidingLocker {
+  id: string;
+  roomId: string;
+  x: number;
+  y: number;
+  label: string;
+}
+
+export interface VentNode {
+  id: string;
+  fromRoomId: string;
+  toRoomId: string;
+  x: number;
+  y: number;
+  spawnX: number;
+  spawnY: number;
+  label: string;
+}
+
 export interface ParticleEntity {
   x: number;
   y: number;
@@ -191,6 +243,17 @@ export interface EngineTelemetry {
   bossShieldHp: number;
 }
 
+export interface RecCameraAimTelemetry {
+  targetLabel: string;
+  distancePx: number;
+  maxRangePx: number;
+  angleDeltaDeg: number;
+  inRange: boolean;
+  inBlindSpot: boolean;
+  readyToSnap: boolean;
+  statusLabel: string;
+}
+
 export interface EngineSnapshot {
   phase: GamePhase;
   missionMode: MissionMode;
@@ -217,6 +280,31 @@ export interface EngineSnapshot {
   recordedFrameCount: number;
   romanceProgress: RomanceProgressDao;
   scheduleSlotKey: 'morning' | 'afternoon' | 'evening' | 'night';
+  environment: DynamicEnvironmentState;
+  targetNightRoomId: string | null;
+  capturedInfilRoomIds: string[];
+  recCameraAim: RecCameraAimTelemetry | null;
+  isHiddenInLocker: boolean;
+  activeVentHint: string | null;
+  activeVantageSpotId: string | null;
+  viewfinderActive: boolean;
+  viewfinderZoom: number;
+  viewfinderTimeLeftSec: number;
+  viewfinderMaxSec: number;
+  lensFocusValue: number;
+  lensTargetFocus: number;
+  lensTolerance: number;
+  lensInSweetSpot: boolean;
+  ghostReplayEnabled: boolean;
+  ghostReplayFrameIndex: number;
+  ghostReplayTotalFrames: number;
+  guardsMeta: Array<{
+    id: string;
+    name: string;
+    roomId: string;
+    persona: NpcPersonaType;
+    state: GuardEntity['state'];
+  }>;
   telemetry: EngineTelemetry;
 }
 
@@ -244,6 +332,14 @@ export interface EngineCallbacks {
     scrapEarned: number;
   }) => void;
   onReplaySaved?: (session: CapturedReplaySession) => void;
+  onEmergencyConsequence?: (penalty: EmergencyPenaltyType, detail: string) => void;
+  onWeatherChanged?: (weather: WeatherCondition, source: 'auto' | 'manual') => void;
+  onTriggerStealthQte?: (
+    contextLabel: string,
+    onWin: () => void,
+    onLose: () => void
+  ) => void;
+  onRiskFxTriggered?: (fx: 'glitched_heart' | 'tense_shutter') => void;
 }
 
 const WORLD_W = 1240;
@@ -295,6 +391,21 @@ const ROMANCE_OBSTACLES: WallRect[] = [
   { x: 1055, y: 635, w: 92, h: 46, label: 'Meja Baca' },
   { x: 245, y: 475, w: 92, h: 48, label: 'Bangku Atap' },
   { x: 390, y: 695, w: 90, h: 45, label: 'Pagar Langit' },
+];
+
+const NIGHT_INFIL_OBSTACLES: WallRect[] = [
+  { x: 165, y: 85, w: 92, h: 46, label: 'Rak Sepatu Kos' },
+  { x: 245, y: 240, w: 72, h: 52, label: 'Loker Koridor' },
+  { x: 460, y: 85, w: 88, h: 48, label: 'Lemari Yuna' },
+  { x: 590, y: 175, w: 96, h: 48, label: 'Ranjang Yuna' },
+  { x: 890, y: 85, w: 88, h: 48, label: 'Lemari Asrama' },
+  { x: 1030, y: 185, w: 94, h: 46, label: 'Meja Rias' },
+  { x: 80, y: 495, w: 94, h: 46, label: 'Meja Oven' },
+  { x: 215, y: 625, w: 96, h: 48, label: 'Rak Bahan' },
+  { x: 485, y: 465, w: 84, h: 46, label: 'Rak Manuskrip' },
+  { x: 605, y: 585, w: 88, h: 48, label: 'Meja Baca' },
+  { x: 895, y: 475, w: 84, h: 46, label: 'Rak Vinyl' },
+  { x: 1030, y: 585, w: 94, h: 46, label: 'Meja Mixer' },
 ];
 
 export function buildDynamicDoorsFromSchema(schema: WorldQuestSchema): DoorPortal[] {
@@ -512,6 +623,8 @@ export class GameEngine {
   private guards: GuardEntity[] = [];
   private cctvs: CctvCamera[] = [];
   private scraps: ScrapPickup[] = [];
+  private lockers: HidingLocker[] = [];
+  private vents: VentNode[] = [];
   private decoys: DecoyGadget[] = [];
   private smokes: SmokeCloud[] = [];
   private particles: ParticleEntity[] = [];
@@ -562,9 +675,24 @@ export class GameEngine {
   };
   private romanceProgress: RomanceProgressDao = loadRomanceProgressDao();
   private ambientSakuraCooldown = 0;
+  private weatherShiftAcc = 0;
+  private environment: DynamicEnvironmentState = {
+    weather: 'clear',
+    blackoutActive: false,
+    autoWeatherEnabled: true,
+    blackoutSecondsLeft: 0,
+    ...getEnvironmentModifiers('clear', false),
+  };
   private contextHint = '';
   private cutsceneCaption = '';
   private chaseTriggered = false;
+  private activeNightTargetRoomId: string | null = null;
+  private capturedInfilRoomIds: string[] = [];
+  private isHiddenInLocker = false;
+  private caughtPenaltyApplied = false;
+  private activeVentHint: string | null = null;
+  private activeVantageSpotId: string | null = null;
+  private lastFacingAngle = 0;
 
   private player = { x: 96, y: 198, vx: 0, vy: 0, radius: 13, speed: 158, sneakSpeed: 86 };
   private cam = { x: 290, y: 210 };
@@ -586,6 +714,21 @@ export class GameEngine {
   private lastRecordTs = 0;
   private recordStartTs = 0;
   private prevRecordedSuspicion = 0;
+
+  private personaOverrides: Record<string, NpcPersonaType> = loadNpcPersonaOverrides();
+  private viewfinderActive = false;
+  private viewfinderZoom = 1.0;
+  private viewfinderTimeLeftSec = 0;
+  private viewfinderMaxSec = 6.5;
+  private lensFocusValue = 50;
+  private lensTargetFocus = 56;
+  private lensOscPhase = 0;
+  private stealthQteCooldown = 0;
+  private shutterAnimProgress = 0;
+  private ghostReplayEnabled = false;
+  private ghostFrames: CapturedReplayFrame[] = [];
+  private ghostFrameAcc = 0;
+  private ghostFrameIdx = 0;
 
   private telemetry: EngineTelemetry = {
     fps: 60,
@@ -618,6 +761,14 @@ export class GameEngine {
     this.callbacks = opts.callbacks;
     this.doors = buildDynamicDoorsFromSchema(this.worldSchema);
     this.activeRoomId = this.worldSchema.rooms[0]?.id ?? 'room_corridor';
+    const initWeather = this.romanceProgress.weatherPreference ?? 'clear';
+    this.environment = {
+      weather: initWeather,
+      blackoutActive: false,
+      autoWeatherEnabled: true,
+      blackoutSecondsLeft: 0,
+      ...getEnvironmentModifiers(initWeather, false),
+    };
     this.resetEntities('chapter_1');
   }
 
@@ -638,7 +789,13 @@ export class GameEngine {
   }
 
   public updateWorldSchema(schema: WorldQuestSchema): void {
-    if (this.missionMode === 'chapter_2' || this.missionMode === 'romance_vn') return;
+    if (
+      this.missionMode === 'chapter_2' ||
+      this.missionMode === 'romance_vn' ||
+      this.missionMode === 'night_infiltration'
+    ) {
+      return;
+    }
     this.worldSchema = schema;
     this.doors = buildDynamicDoorsFromSchema(schema);
     this.emitSnapshot();
@@ -657,8 +814,16 @@ export class GameEngine {
     const prevSlot = getScheduleSlotKey(this.studioPrefs.timeMinutes);
     this.studioPrefs = nextPrefs;
     const nextSlot = getScheduleSlotKey(nextPrefs.timeMinutes);
-    if (this.missionMode === 'romance_vn' && prevSlot !== nextSlot) {
-      this.callbacks.onTimeSlotOrRoomSync?.(nextSlot, this.activeRoomId);
+    if (prevSlot !== nextSlot) {
+      if (this.missionMode === 'romance_vn') {
+        this.callbacks.onTimeSlotOrRoomSync?.(nextSlot, this.activeRoomId);
+      }
+      if (this.environment.autoWeatherEnabled) {
+        const slotWeather = computeSlotWeather(this.romanceProgress.dayCount, nextSlot);
+        if (slotWeather !== this.environment.weather) {
+          this.setWeatherOverride(slotWeather, true);
+        }
+      }
     }
     this.emitSnapshot();
   }
@@ -738,8 +903,232 @@ export class GameEngine {
     this.emitSnapshot();
   }
 
+  public syncRomanceProgress(nextProgress: RomanceProgressDao): void {
+    this.romanceProgress = nextProgress;
+    this.emitSnapshot();
+  }
+
+  public deployHiddenCameraHere(): void {
+    const res = applyDeployHiddenCamera(
+      this.romanceProgress,
+      this.activeRoomId,
+      this.player.x,
+      this.player.y,
+      this.lastFacingAngle
+    );
+    if (!res.ok) {
+      this.callbacks.onToast('Tanam Spy Cam Gagal', res.message, 'warning');
+      return;
+    }
+    this.romanceProgress = res.nextProgress;
+    saveRomanceProgressDao(this.romanceProgress);
+    this.spawnParticles(this.player.x, this.player.y, 12, '#38bdf8', 75, 2.6, 0.45);
+    this.playSfx(780, 'sine', 0.12);
+    this.callbacks.onToast('Spy Cam Terpasang!', res.message, 'success');
+    this.emitSnapshot();
+  }
+
   public getPhase(): GamePhase {
     return this.phase;
+  }
+
+  public isLensInSweetSpot(): boolean {
+    const tol = getWorkshopEffectiveBonuses(this.romanceProgress).viewfinderTolerance;
+    return Math.abs(this.lensFocusValue - this.lensTargetFocus) <= tol;
+  }
+
+  public toggleViewfinder(force?: boolean): void {
+    if (this.phase !== 'PLAYING') return;
+    const next = force !== undefined ? force : !this.viewfinderActive;
+    this.viewfinderActive = next;
+    if (next) {
+      const bonuses = getWorkshopEffectiveBonuses(this.romanceProgress);
+      this.viewfinderMaxSec = bonuses.viewfinderMaxDurationSec;
+      this.viewfinderTimeLeftSec = bonuses.viewfinderMaxDurationSec;
+      this.lensTargetFocus = 34 + Math.round(Math.random() * 36);
+      this.playSfx(640, 'sine', 0.08);
+      this.callbacks.onToast(
+        `Viewfinder Aktif (${this.viewfinderMaxSec.toFixed(1)}d)`,
+        'Waktu melambat 0.35x. Arahkan Fokus Lensa ke Zona Hijau sebelum menekan [Space]!',
+        'info'
+      );
+    } else {
+      this.viewfinderTimeLeftSec = 0;
+      this.playSfx(460, 'sine', 0.06);
+    }
+    this.emitSnapshot();
+  }
+
+  public setLensFocusValue(val: number): void {
+    this.lensFocusValue = Math.max(0, Math.min(100, Math.round(val)));
+    this.emitSnapshot();
+  }
+
+  public nudgeLensFocus(delta: number): void {
+    this.setLensFocusValue(this.lensFocusValue + delta);
+  }
+
+  public setActiveAliasId(aliasId: AliasIdentityId): void {
+    this.romanceProgress = {
+      ...this.romanceProgress,
+      activeAliasId: aliasId,
+    };
+    saveRomanceProgressDao(this.romanceProgress);
+    this.emitSnapshot();
+  }
+
+  public setGuardPersonaOverride(guardId: string, persona: NpcPersonaType): void {
+    this.personaOverrides = { ...this.personaOverrides, [guardId]: persona };
+    saveNpcPersonaOverrides(this.personaOverrides);
+    for (const g of this.guards) {
+      if (g.id === guardId) {
+        g.persona = persona;
+      }
+    }
+    const profile = getNpcPersonaProfile(persona);
+    this.callbacks.onToast(
+      `Persona NPC Diubah: ${profile.shortTag}`,
+      profile.description,
+      'info'
+    );
+    this.emitSnapshot();
+  }
+
+  public toggleGhostReplay(force?: boolean): void {
+    const next = force !== undefined ? force : !this.ghostReplayEnabled;
+    if (next) {
+      const sessions = loadStoredReplaySessions();
+      const bestSession =
+        [...sessions].sort((a, b) => b.frames.length - a.frames.length)[0] ?? sessions[0];
+      this.ghostFrames = bestSession?.frames ?? [];
+      this.ghostFrameIdx = 0;
+      this.ghostFrameAcc = 0;
+      if (this.ghostFrames.length === 0) {
+        this.callbacks.onToast('Ghost Replay Kosong', 'Belum ada rekaman rute stealth tersimpan.', 'warning');
+        return;
+      }
+      this.callbacks.onToast(
+        'Ghost Replay Rute Terbaik Aktif',
+        `Memutar siluet rute "${bestSession.name}" (${this.ghostFrames.length} frame).`,
+        'info'
+      );
+    }
+    this.ghostReplayEnabled = next;
+    this.emitSnapshot();
+  }
+
+  public setGhostReplayFrames(frames: CapturedReplayFrame[]): void {
+    this.ghostFrames = frames;
+    this.ghostFrameIdx = 0;
+    this.emitSnapshot();
+  }
+
+  public getPlayerPosition(): { activeRoomId: string; playerX: number; playerY: number } {
+    return {
+      activeRoomId: this.activeRoomId,
+      playerX: Math.round(this.player.x),
+      playerY: Math.round(this.player.y),
+    };
+  }
+
+  public restoreCloudPosition(activeRoomId: string, x: number, y: number): void {
+    const matchingRoom = this.worldSchema.rooms.find((r) => r.id === activeRoomId);
+    if (matchingRoom) {
+      this.activeRoomId = matchingRoom.id;
+      this.player.x = Math.max(matchingRoom.x + 24, Math.min(matchingRoom.x + matchingRoom.width - 24, x));
+      this.player.y = Math.max(matchingRoom.y + 24, Math.min(matchingRoom.y + matchingRoom.height - 24, y));
+      this.cam.x = this.player.x;
+      this.cam.y = this.player.y;
+    }
+    this.emitSnapshot();
+  }
+
+  private evaluateRecCameraAim(effMin: number): RecCameraAimTelemetry | null {
+    const specs = getCameraEffectiveSpecs(
+      this.romanceProgress.cameraGear,
+      this.romanceProgress.stealthSkills,
+      this.romanceProgress.rentState.vipTier,
+      this.romanceProgress.workshopUpgrades
+    );
+    const lighting = computeDayNightLighting(effMin);
+    const darkPenalty =
+      this.environment.blackoutActive || lighting.visionRangeMultiplier < 0.75
+        ? Math.max(0.75, 0.8 + specs.nightVisionLevel * 0.12)
+        : 1.0;
+    const maxRangePx = Math.round(
+      (specs.lensRangePx + this.progression.skills.wideScanner * 22) * darkPenalty
+    );
+
+    if (this.missionMode === 'night_infiltration') {
+      const target = NIGHT_INFILTRATION_TARGETS.find((t) => t.roomId === this.activeRoomId);
+      const roomGuard = this.guards.find((g) => g.roomId === this.activeRoomId);
+      if (!target) return null;
+
+      const dSecret = Math.hypot(target.targetX - this.player.x, target.targetY - this.player.y);
+      const dGuard = roomGuard
+        ? Math.hypot(roomGuard.x - this.player.x, roomGuard.y - this.player.y)
+        : Infinity;
+      const aimAtGuard = Boolean(roomGuard && dGuard < dSecret);
+      const distancePx = Math.round(aimAtGuard ? dGuard : dSecret);
+
+      let angleDeltaDeg = 180;
+      let inBlindSpot = true;
+      if (roomGuard && roomGuard.state !== 'STUNNED') {
+        const angFromGuardToPlayer = Math.atan2(
+          this.player.y - roomGuard.y,
+          this.player.x - roomGuard.x
+        );
+        let diff = Math.abs(angFromGuardToPlayer - roomGuard.angle);
+        while (diff > Math.PI) diff = Math.abs(Math.PI * 2 - diff);
+        angleDeltaDeg = Math.round((diff * 180) / Math.PI);
+        const rumorBonusDeg =
+          this.romanceProgress.rumorPatrolOverride?.roomId === this.activeRoomId
+            ? this.romanceProgress.rumorPatrolOverride.blindSpotBonusDeg
+            : 0;
+        const guardVisionDeg = Math.max(24, 42 - rumorBonusDeg * 0.5);
+        inBlindSpot = angleDeltaDeg > guardVisionDeg;
+      }
+
+      const inRange = distancePx <= maxRangePx;
+      const readyToSnap = inRange && inBlindSpot;
+      const statusLabel = !inRange
+        ? `TERLALU JAUH (${distancePx}/${maxRangePx}px)`
+        : !inBlindSpot
+          ? `BAHAYA · MASUK SUDUT PANDANG (${angleDeltaDeg}°)`
+          : `SIAP BIDIK · TITIK BUTA (${angleDeltaDeg}°)`;
+
+      return {
+        targetLabel: aimAtGuard ? target.charName : `${target.charName} · ${target.secretLabel}`,
+        distancePx,
+        maxRangePx,
+        angleDeltaDeg,
+        inRange,
+        inBlindSpot,
+        readyToSnap,
+        statusLabel,
+      };
+    }
+
+    if (this.missionMode === 'romance_vn') {
+      const slotKey = getScheduleSlotKey(effMin);
+      const nearChar = ROMANCE_CHARACTERS.find((c) => c.schedule[slotKey].roomId === this.activeRoomId);
+      if (!nearChar) return null;
+      const slot = nearChar.schedule[slotKey];
+      const distancePx = Math.round(Math.hypot(slot.x - this.player.x, slot.y - this.player.y));
+      const inRange = distancePx <= maxRangePx + 15;
+      return {
+        targetLabel: nearChar.name,
+        distancePx,
+        maxRangePx: maxRangePx + 15,
+        angleDeltaDeg: 180,
+        inRange,
+        inBlindSpot: true,
+        readyToSnap: inRange,
+        statusLabel: inRange ? 'POSISI POTRET IDEAL' : `DEKATI TARGET (${distancePx}px)`,
+      };
+    }
+
+    return null;
   }
 
   public getSnapshot(): EngineSnapshot {
@@ -786,15 +1175,106 @@ export class GameEngine {
         capturedMediaQueue: [...this.romanceProgress.capturedMediaQueue],
         dailySuppliesInventory: { ...this.romanceProgress.dailySuppliesInventory },
         ownedAccessories: [...this.romanceProgress.ownedAccessories],
+        angryCharacters: { ...(this.romanceProgress.angryCharacters ?? {}) },
+        jealousyMap: { ...(this.romanceProgress.jealousyMap ?? {}) },
+        discoveredVantageIds: [...(this.romanceProgress.discoveredVantageIds ?? [])],
+        hiddenCameras: [...(this.romanceProgress.hiddenCameras ?? [])],
+        unlockedDiaryClues: [...(this.romanceProgress.unlockedDiaryClues ?? [])],
+        workshopUpgrades: { ...(this.romanceProgress.workshopUpgrades ?? { viewfinderDurationLv: 0, batteryCapacityLv: 0, tacticalPackLv: 0 }) },
       },
       scheduleSlotKey: getScheduleSlotKey(effMin),
+      environment: { ...this.environment },
+      targetNightRoomId: this.activeNightTargetRoomId,
+      capturedInfilRoomIds: [...this.capturedInfilRoomIds],
+      recCameraAim: this.evaluateRecCameraAim(effMin),
+      isHiddenInLocker: this.isHiddenInLocker,
+      activeVentHint: this.activeVentHint,
+      activeVantageSpotId: this.activeVantageSpotId,
+      viewfinderActive: this.viewfinderActive,
+      viewfinderZoom: Number(this.viewfinderZoom.toFixed(2)),
+      viewfinderTimeLeftSec: Number(Math.max(0, this.viewfinderTimeLeftSec).toFixed(1)),
+      viewfinderMaxSec: Number(this.viewfinderMaxSec.toFixed(1)),
+      lensFocusValue: this.lensFocusValue,
+      lensTargetFocus: this.lensTargetFocus,
+      lensTolerance: getWorkshopEffectiveBonuses(this.romanceProgress).viewfinderTolerance,
+      lensInSweetSpot: this.isLensInSweetSpot(),
+      ghostReplayEnabled: this.ghostReplayEnabled,
+      ghostReplayFrameIndex: this.ghostFrameIdx,
+      ghostReplayTotalFrames: this.ghostFrames.length,
+      guardsMeta: this.guards.map((g, idx) => ({
+        id: g.id,
+        name: g.name,
+        roomId: g.roomId,
+        persona: g.persona ?? assignDefaultGuardPersona(g.id, idx),
+        state: g.state,
+      })),
       telemetry: { ...this.telemetry },
     };
+  }
+
+  public setWeatherOverride(weather: WeatherCondition, silent = false): void {
+    const mods = getEnvironmentModifiers(weather, this.environment.blackoutActive);
+    this.environment = {
+      ...this.environment,
+      weather,
+      ...mods,
+    };
+    this.romanceProgress = { ...this.romanceProgress, weatherPreference: weather };
+    saveRomanceProgressDao(this.romanceProgress);
+    this.callbacks.onWeatherChanged?.(weather, silent ? 'auto' : 'manual');
+    if (!silent) {
+      this.callbacks.onToast(
+        `Cuaca: ${mods.weatherLabel}`,
+        weather === 'rain'
+          ? 'Suara langkah teredam 35% + Bonus Foto 25% & SP +20%.'
+          : weather === 'fog'
+            ? 'Pandang penjaga/CCTV menyusut 32% + Bonus Foto 30% & SP +25%.'
+            : 'Visibilitas normal kembali.',
+        'info'
+      );
+    }
+    this.emitSnapshot();
+  }
+
+  public toggleBlackout(force?: boolean): void {
+    const nextBlackout = force !== undefined ? force : !this.environment.blackoutActive;
+    const mods = getEnvironmentModifiers(this.environment.weather, nextBlackout);
+    this.environment = {
+      ...this.environment,
+      blackoutActive: nextBlackout,
+      blackoutSecondsLeft: nextBlackout ? 20 : 0,
+      ...mods,
+    };
+    this.playSfx(nextBlackout ? 140 : 420, nextBlackout ? 'sawtooth' : 'sine', 0.22);
+    this.callbacks.onToast(
+      nextBlackout ? '⚡ Pemadaman Listrik!' : '💡 Listrik Kembali Normal',
+      nextBlackout
+        ? 'Lampu padam 20 detik! Radius pandang CCTV & penjaga turun drastis.'
+        : 'Penerangan gedung menyala kembali.',
+      nextBlackout ? 'warning' : 'success'
+    );
+    this.emitSnapshot();
+  }
+
+  public setAutoWeather(enabled: boolean): void {
+    this.environment = {
+      ...this.environment,
+      autoWeatherEnabled: enabled,
+    };
+    this.emitSnapshot();
   }
 
   public updateRomanceProgress(next: RomanceProgressDao): void {
     this.romanceProgress = next;
     saveRomanceProgressDao(next);
+    if (next.weatherPreference && next.weatherPreference !== this.environment.weather) {
+      const mods = getEnvironmentModifiers(next.weatherPreference, this.environment.blackoutActive);
+      this.environment = {
+        ...this.environment,
+        weather: next.weatherPreference,
+        ...mods,
+      };
+    }
     this.emitSnapshot();
   }
 
@@ -941,7 +1421,19 @@ export class GameEngine {
   public restAtCafeOrNextDay(): void {
     const nextProg = evaluateDayAdvanceRentState(this.romanceProgress);
     this.romanceProgress = nextProg;
+    const nextWeather = this.environment.autoWeatherEnabled
+      ? computeSlotWeather(nextProg.dayCount, 'morning')
+      : nextProg.weatherPreference ?? 'clear';
+    this.romanceProgress = { ...nextProg, weatherPreference: nextWeather };
     saveRomanceProgressDao(this.romanceProgress);
+    this.environment = {
+      ...this.environment,
+      weather: nextWeather,
+      blackoutActive: false,
+      blackoutSecondsLeft: 0,
+      ...getEnvironmentModifiers(nextWeather, false),
+    };
+    this.callbacks.onWeatherChanged?.(nextWeather, 'auto');
     if (this.studioPrefs.schedulingEnabled) {
       this.studioPrefs = { ...this.studioPrefs, timeMinutes: 8 * 60 };
     }
@@ -957,7 +1449,7 @@ export class GameEngine {
     } else {
       this.callbacks.onToast(
         `Hari ke-${nextProg.dayCount} Dimulai`,
-        `Stamina ${nextProg.stamina}%, +¢25 saku. Tenggat sewa: ${Math.max(0, daysLeft)} hari lagi.`,
+        `Stamina ${nextProg.stamina}%, +${15} koin dasar + bonus kontrak VIP. Tenggat sewa: ${Math.max(0, daysLeft)} hari lagi.`,
         'success'
       );
     }
@@ -1002,16 +1494,37 @@ export class GameEngine {
     if (!this.unlockedDoorIds.includes(doorId)) {
       this.unlockedDoorIds.push(doorId);
     }
-    this.flags.has_lvl2_keycard = true;
-    this.scrapEarned += 15;
-    this.missionScore += 180;
-    this.callbacks.onScrapEarned(15);
-    this.playSfx(720, 'triangle', 0.14);
-    this.callbacks.onToast(
-      this.t('Kunci Dibobol', 'Lock Picked'),
-      this.t('Pintu sekuriti terbuka tanpa Keycard (+15 Scrap).', 'Security door bypassed (+15 Scrap).'),
-      'success'
-    );
+    const doorObj = this.doors.find((d) => d.id === doorId);
+    if (doorObj?.requiredFlag) {
+      this.flags[doorObj.requiredFlag] = true;
+    }
+
+    if (this.missionMode === 'night_infiltration') {
+      this.completeQuest('nq_lockpick');
+      this.romanceProgress = {
+        ...this.romanceProgress,
+        allowanceCoins: this.romanceProgress.allowanceCoins + 15,
+      };
+      saveRomanceProgressDao(this.romanceProgress);
+      this.missionScore += 200;
+      this.playSfx(740, 'triangle', 0.14);
+      this.callbacks.onToast(
+        'Kunci Kamar Dibobol!',
+        `${doorObj?.label ?? 'Pintu target'} terbuka diam-diam (+15 Koin).`,
+        'success'
+      );
+    } else {
+      this.flags.has_lvl2_keycard = true;
+      this.scrapEarned += 15;
+      this.missionScore += 180;
+      this.callbacks.onScrapEarned(15);
+      this.playSfx(720, 'triangle', 0.14);
+      this.callbacks.onToast(
+        this.t('Kunci Dibobol', 'Lock Picked'),
+        this.t('Pintu sekuriti terbuka tanpa Keycard (+15 Scrap).', 'Security door bypassed (+15 Scrap).'),
+        'success'
+      );
+    }
     this.phase = 'PLAYING';
     this.emitSnapshot();
   }
@@ -1030,6 +1543,34 @@ export class GameEngine {
         this.completeQuest('q_hack');
         this.scrapEarned += 25;
         this.callbacks.onScrapEarned(25);
+        const existingArchives = this.romanceProgress.decryptedArchiveIds ?? ['arch_1'];
+        const nextArchive = !existingArchives.includes('arch_2')
+          ? 'arch_2'
+          : !existingArchives.includes('arch_3')
+            ? 'arch_3'
+            : null;
+        let nextProg: RomanceProgressDao = {
+          ...this.romanceProgress,
+          decryptedArchiveIds: nextArchive ? [...existingArchives, nextArchive] : existingArchives,
+          stealthPoints: (this.romanceProgress.stealthPoints ?? 0) + 15,
+        };
+        nextProg = pushCampusGazetteEntry(nextProg, {
+          category: 'heist',
+          headline: 'PERETASAN TERMINAL SUKSES: Berkas Dewan Pengawas Bocor!',
+          summary: nextArchive
+            ? 'Terminal server didekripsi 100% dan membuka arsip baru di Midnight Archives.'
+            : 'Terminal server berhasil didekripsi tanpa meninggalkan jejak.',
+          impactLabel: '+15 SP · Arsip Terdekripsi',
+        });
+        this.romanceProgress = nextProg;
+        saveRomanceProgressDao(this.romanceProgress);
+        if (nextArchive) {
+          this.callbacks.onToast(
+            'Midnight Archives Terbuka!',
+            'Berkas dekripsi baru dapat dibaca & diputar di Ponsel In-Game.',
+            'success'
+          );
+        }
       } else {
         this.callbacks.onToast(
           'Terminal Cipher',
@@ -1040,12 +1581,26 @@ export class GameEngine {
     } else {
       // Failed cipher injection alerts nearby guard slightly
       this.playSfx(175, 'sawtooth', 0.16);
+      this.callbacks.onRiskFxTriggered?.('tense_shutter');
       const near = this.guards.find((g) => g.roomId === this.activeRoomId);
       if (near && near.state !== 'STUNNED') {
         near.suspicion = Math.min(0.9, near.suspicion + 0.35);
         near.investigateTarget = { x: this.player.x, y: this.player.y };
         near.investigateTimer = 4.0;
       }
+      this.romanceProgress = pushCampusGazetteEntry(
+        {
+          ...this.romanceProgress,
+          exposureRate: Math.min(100, (this.romanceProgress.exposureRate ?? 18) + 8),
+        },
+        {
+          category: 'blunder',
+          headline: 'PERINGATAN KEAMANAN: Upaya Peretasan Terminal Terdeteksi',
+          summary: 'Alarm kecil berbunyi saat penyusup gagal memecahkan cipher server malam.',
+          impactLabel: 'Kecurigaan +8%',
+        }
+      );
+      saveRomanceProgressDao(this.romanceProgress);
       this.callbacks.onToast(
         this.t('Cipher Gagal!', 'Cipher Failed!'),
         this.t('Terminal mengeluarkan bunyi alarm kecil.', 'Terminal emitted an alert chirp.'),
@@ -1061,34 +1616,54 @@ export class GameEngine {
     studioSchema: WorldQuestSchema;
     daily?: DailyChallengeConfig | null;
     withCutscene?: boolean;
+    targetRoomId?: string;
   }): void {
     this.missionMode = opts.mode;
     this.dailyConfig = opts.daily ?? null;
     this.worldSchema =
       opts.mode === 'romance_vn'
         ? ROMANCE_CAMPUS_SCHEMA
-        : opts.mode === 'chapter_2'
-          ? CHAPTER_2_WORLD_SCHEMA
-          : opts.studioSchema;
+        : opts.mode === 'night_infiltration'
+          ? NIGHT_INFILTRATION_WORLD_SCHEMA
+          : opts.mode === 'chapter_2'
+            ? CHAPTER_2_WORLD_SCHEMA
+            : opts.studioSchema;
     this.doors = buildDynamicDoorsFromSchema(this.worldSchema);
     this.resetEntities(opts.mode);
 
+    this.activeNightTargetRoomId =
+      opts.mode === 'night_infiltration'
+        ? opts.targetRoomId ?? NIGHT_INFILTRATION_TARGETS[0].roomId
+        : null;
+    this.capturedInfilRoomIds = [];
+
     const startRoom = this.worldSchema.rooms[0];
-    this.activeRoomId = startRoom?.id ?? (opts.mode === 'romance_vn' ? 'campus_park' : 'room_corridor');
+    this.activeRoomId =
+      startRoom?.id ??
+      (opts.mode === 'romance_vn'
+        ? 'campus_park'
+        : opts.mode === 'night_infiltration'
+          ? 'infil_hallway'
+          : 'room_corridor');
     this.player.x = (startRoom?.x ?? 20) + 76;
     this.player.y = (startRoom?.y ?? 20) + 178;
     this.cam.x = this.player.x + 150;
     this.cam.y = this.player.y;
 
     const baseEmp = this.saveSchema.stats.find((s) => s.key === 'empCharges')?.defaultValue ?? 2;
+    const workshopExtraCharges = getWorkshopEffectiveBonuses(this.romanceProgress).extraTacticalCharges;
     this.empCharges =
       this.dailyConfig?.modifier === 'zero_emp'
         ? 0
-        : baseEmp + this.progression.craftedGadgets.empExtra;
-    this.decoyCharges = this.progression.craftedGadgets.decoyCharges;
-    this.smokeCharges = this.progression.craftedGadgets.smokeCharges;
+        : baseEmp + this.progression.craftedGadgets.empExtra + workshopExtraCharges;
+    this.decoyCharges = this.progression.craftedGadgets.decoyCharges + workshopExtraCharges;
+    this.smokeCharges = this.progression.craftedGadgets.smokeCharges + workshopExtraCharges;
 
     this.isSneaking = false;
+    this.isHiddenInLocker = false;
+    this.caughtPenaltyApplied = false;
+    this.activeVentHint = null;
+    this.activeVantageSpotId = null;
     this.suspicion = 0;
     this.hackProgress = 0;
     this.hackSpeedMult = 1.0;
@@ -1119,6 +1694,21 @@ export class GameEngine {
         metadata: `cost=${g.cost}`,
       }));
       this.npcStates = { ...ROMANCE_CAMPUS_SCHEMA.npcInitialStates };
+    } else if (opts.mode === 'night_infiltration') {
+      this.romanceProgress = loadRomanceProgressDao();
+      this.completedQuests = [];
+      this.flags = {
+        lock_yuna: false,
+        lock_rina: false,
+        lock_nadia: false,
+        lock_kaede: false,
+        lock_kaito: false,
+        infil_door_opened: false,
+        infil_evidence_snapped: false,
+        infil_escaped: false,
+      };
+      this.inventory = this.saveSchema.inventoryItems.map((i) => ({ ...i }));
+      this.npcStates = { ...NIGHT_INFILTRATION_WORLD_SCHEMA.npcInitialStates };
     } else {
       this.completedQuests = ['q_infiltrate'];
       this.flags = {
@@ -1130,40 +1720,63 @@ export class GameEngine {
     }
 
     this.cutsceneTimer = 0;
+    this.weatherShiftAcc = 0;
+    const isNightBlackoutMod = this.dailyConfig?.modifier === 'blackout_night';
+    const currentSlotKey = getScheduleSlotKey(
+      this.studioPrefs.schedulingEnabled ? this.studioPrefs.timeMinutes : 12 * 60
+    );
+    const startWeather = this.environment.autoWeatherEnabled
+      ? computeSlotWeather(this.romanceProgress.dayCount, currentSlotKey)
+      : this.romanceProgress.weatherPreference ?? 'clear';
+    this.environment = {
+      ...this.environment,
+      weather: startWeather,
+      blackoutActive: isNightBlackoutMod,
+      blackoutSecondsLeft: isNightBlackoutMod ? 45 : 0,
+      ...getEnvironmentModifiers(startWeather, isNightBlackoutMod),
+    };
+    this.callbacks.onWeatherChanged?.(startWeather, 'auto');
     this.heatmapGrid.fill(0);
     this.perfHeatmapGrid.fill(0);
+
+    const activeTarget = NIGHT_INFILTRATION_TARGETS.find(
+      (t) => t.roomId === this.activeNightTargetRoomId
+    );
 
     if (opts.withCutscene !== false && !this.studioPrefs.skipIntroCutscene) {
       this.phase = 'CUTSCENE';
       this.cutsceneCaption =
         opts.mode === 'romance_vn'
           ? this.t(
-              'Semester Musim Semi · Taman Kampus — Rina, Nadia, dan Kaito menantimu sesuai jadwal 24 jam kampus.',
-              'Spring Semester · Campus Park — Rina, Nadia, and Kaito await according to the 24h campus schedule.'
+              'Semester Musim Semi · Taman Kampus — Yuna, Kaede, Rina, Nadia, dan Kaito menantimu sesuai jadwal kampus.',
+              'Spring Semester · Campus Park — Yuna, Kaede, Rina, Nadia, and Kaito await.'
             )
-          : opts.mode === 'chapter_2'
-            ? this.t(
-                'Chapter 2 · Hanggar Sektor Inti — Boss Drone Sentinel-X berpatroli di sekitar Brankas Pusat.',
-                'Chapter 2 · Core Sector — Boss Drone Sentinel-X patrols the Central Vault.'
-              )
-            : this.t(
-                '23:15 · Koridor Barat — Rina melaporkan sistem keamanan Sektor B aktif.',
-                '23:15 · West Corridor — Rina reports Sector B security grid is online.'
-              );
+          : opts.mode === 'night_infiltration'
+            ? `23:45 · Operasi Kamera Malam — Bobol pintu kamar ${activeTarget?.charName ?? 'target'}, potret/rekam rahasia diam-diam [Space], lalu kabur!`
+            : opts.mode === 'chapter_2'
+              ? this.t(
+                  'Chapter 2 · Hanggar Sektor Inti — Boss Drone Sentinel-X berpatroli di sekitar Brankas Pusat.',
+                  'Chapter 2 · Core Sector — Boss Drone Sentinel-X patrols the Central Vault.'
+                )
+              : this.t(
+                  '23:15 · Koridor Barat — Rina melaporkan sistem keamanan Sektor B aktif.',
+                  '23:15 · West Corridor — Rina reports Sector B security grid is online.'
+                );
     } else {
       this.phase = 'PLAYING';
       this.callbacks.onToast(
         opts.mode === 'romance_vn'
-          ? this.t('Campus Heartbeat Dimulai', 'Campus Heartbeat Started')
-          : this.t('Misi Dimulai', 'Mission Started'),
+          ? 'Campus Heartbeat Dimulai'
+          : opts.mode === 'night_infiltration'
+            ? 'Infiltrasi Kamar Malam Dimulai'
+            : this.t('Misi Dimulai', 'Mission Started'),
         opts.mode === 'romance_vn'
-          ? this.t(
-              'Temui Rina, Nadia, atau Kaito sesuai jam kampus, beri hadiah, dan raih 100% Afeksi!',
-              'Meet Rina, Nadia, or Kaito based on campus hours, give gifts, and reach 100% Affection!'
-            )
-          : opts.mode === 'chapter_2'
-            ? this.t('Lumpuhkan Boss Drone Sentinel-X dan retas Brankas Pusat!', 'Disable Boss Drone Sentinel-X and hack Central Vault!')
-            : this.t('Cari Keycard, foto bukti, dan retas Server VIP.', 'Find Keycard, snap evidence, and hack VIP Server.'),
+          ? 'Temui 5 karakter sesuai jam kampus, beri hadiah, dan raih 100% Afeksi!'
+          : opts.mode === 'night_infiltration'
+            ? `Target kontrak: ${activeTarget?.roomName ?? 'Kamar Karakter'}. Bobol kunci [E], rekam rahasia [Space], lalu kabur ke Koridor!`
+            : opts.mode === 'chapter_2'
+              ? this.t('Lumpuhkan Boss Drone Sentinel-X dan retas Brankas Pusat!', 'Disable Boss Drone Sentinel-X and hack Central Vault!')
+              : this.t('Cari Keycard, foto bukti, dan retas Server VIP.', 'Find Keycard, snap evidence, and hack VIP Server.'),
         'info'
       );
     }
@@ -1280,14 +1893,26 @@ export class GameEngine {
     this.playSfx(880, 'sine', 0.14);
     this.spawnParticles(this.player.x, this.player.y, 10, '#fbbf24', 75, 2.5, 0.45);
 
-    for (const g of this.guards) {
-      if (g.roomId === this.activeRoomId && g.state !== 'STUNNED') {
+    let luredCount = 0;
+    for (let idx = 0; idx < this.guards.length; idx++) {
+      const g = this.guards[idx];
+      const profile = getNpcPersonaProfile(g.persona ?? assignDefaultGuardPersona(g.id, idx));
+      const dToDecoy = Math.hypot(g.x - this.player.x, g.y - this.player.y);
+      if (g.roomId === this.activeRoomId && g.state !== 'STUNNED' && dToDecoy <= profile.decoySensitivityRadius) {
         g.investigateTarget = { x: this.player.x, y: this.player.y };
-        g.investigateTimer = 6.5;
+        g.investigateTimer = profile.investigateDurationSec;
+        g.pauseTimer = 0;
         g.state = 'INVESTIGATE';
+        luredCount++;
       }
     }
-    this.callbacks.onToast('Noise Decoy Terpasang', 'Satpam terpancing ke posisi umpan suara.', 'info');
+    this.callbacks.onToast(
+      'Noise Decoy Terpasang',
+      luredCount > 0
+        ? `${luredCount} NPC terpancing suara umpan (sensitif persona Curious).`
+        : 'Umpan aktif — penjaga di luar radius pendengaran.',
+      'info'
+    );
     this.emitSnapshot();
   }
 
@@ -1307,10 +1932,46 @@ export class GameEngine {
 
   public triggerPhoto(): void {
     if (this.phase !== 'PLAYING') return;
+    this.shutterAnimProgress = 1.0;
     this.callbacks.onFlash();
-    this.playSfx(960, 'triangle', 0.12);
+    this.playShutterSfx();
     this.triggerShake(0.18);
     this.triggerHaptic(22);
+
+    const sweetSpotBonus = this.viewfinderActive && this.isLensInSweetSpot();
+    const missedViewfinderTiming = this.viewfinderActive && !sweetSpotBonus;
+    const weatherPhotoMult = this.environment.photoScoreMultiplier ?? 1.0;
+    const focusCoinMultiplier = (sweetSpotBonus ? 1.35 : 1.0) * weatherPhotoMult;
+
+    if (missedViewfinderTiming) {
+      const roomGuard = this.guards.find((g) => g.roomId === this.activeRoomId);
+      if (roomGuard && roomGuard.state !== 'STUNNED') {
+        roomGuard.suspicion = Math.min(0.95, roomGuard.suspicion + 0.35);
+        roomGuard.investigateTarget = { x: this.player.x, y: this.player.y };
+        roomGuard.investigateTimer = 4.5;
+      }
+      this.suspicion = Math.min(0.95, this.suspicion + 0.28);
+      this.callbacks.onRiskFxTriggered?.('tense_shutter');
+      this.romanceProgress = pushCampusGazetteEntry(
+        {
+          ...this.romanceProgress,
+          exposureRate: Math.min(100, (this.romanceProgress.exposureRate ?? 18) + 10),
+          socialPressureScore: Math.min(100, (this.romanceProgress.socialPressureScore ?? 15) + 6),
+        },
+        {
+          category: 'blunder',
+          headline: 'KILATAN LENSA CEROBOH: Pemotretan Meleset Memicu Kecurigaan!',
+          summary: 'Rana kamera berbunyi di luar fokus Viewfinder sehingga menarik perhatian sekitar.',
+          impactLabel: 'Kecurigaan +10% · Tense Shutter',
+        }
+      );
+      saveRomanceProgressDao(this.romanceProgress);
+      this.callbacks.onToast(
+        'Timing Viewfinder Meleset!',
+        'Reticle di luar zona hijau! Kecurigaan melonjak drastis.',
+        'warning'
+      );
+    }
 
     const p = this.player;
     this.spawnParticles(
@@ -1324,7 +1985,9 @@ export class GameEngine {
     );
     const cameraSpecs = getCameraEffectiveSpecs(
       this.romanceProgress.cameraGear,
-      this.romanceProgress.stealthSkills
+      this.romanceProgress.stealthSkills,
+      this.romanceProgress.rentState.vipTier,
+      this.romanceProgress.workshopUpgrades
     );
     const rangeBoost =
       this.progression.skills.wideScanner * 22 + Math.max(0, cameraSpecs.lensRangePx - 155);
@@ -1344,6 +2007,167 @@ export class GameEngine {
       this.studioPrefs.schedulingEnabled ? this.studioPrefs.timeMinutes : 12 * 60
     );
 
+    if (this.missionMode === 'night_infiltration') {
+      const target = NIGHT_INFILTRATION_TARGETS.find((t) => t.roomId === this.activeRoomId);
+      const roomGuard = this.guards.find((g) => g.roomId === this.activeRoomId);
+      const effMin = this.studioPrefs.schedulingEnabled ? this.studioPrefs.timeMinutes : 23 * 60;
+      const aim = this.evaluateRecCameraAim(effMin);
+      const snapRadius = aim?.maxRangePx ?? (148 + rangeBoost);
+      const nearTargetSecret =
+        target && Math.hypot(target.targetX - p.x, target.targetY - p.y) <= snapRadius;
+      const nearTargetChar =
+        roomGuard && Math.hypot(roomGuard.x - p.x, roomGuard.y - p.y) <= snapRadius;
+
+      if (target && (nearTargetSecret || nearTargetChar)) {
+        const isBlindSpotClean = aim ? aim.inBlindSpot : true;
+        if (!isBlindSpotClean && roomGuard && roomGuard.state !== 'STUNNED') {
+          roomGuard.suspicion = Math.min(0.95, roomGuard.suspicion + 0.42);
+          roomGuard.investigateTarget = { x: p.x, y: p.y };
+          roomGuard.investigateTimer = 4.5;
+          const pen = applyTieredAffectionPenalty(this.romanceProgress, target.charId, {
+            source: 'caught_camera_cone',
+            reason: `Memotret langsung dari sudut depan (${aim?.angleDeltaDeg ?? 0}°) di ${target.roomName}`,
+            roomId: target.roomId,
+            slotKey: 'night',
+          });
+          this.romanceProgress = pen.nextProgress;
+          saveRomanceProgressDao(this.romanceProgress);
+          this.callbacks.onToast(
+            'Terdeteksi Sudut Pandang NPC!',
+            `Kamu memotret dari sudut depan (${aim?.angleDeltaDeg ?? 0}°)! ${pen.summary}.`,
+            'warning'
+          );
+        }
+
+        this.photoCount++;
+        const isNewRoom = !this.capturedInfilRoomIds.includes(target.roomId);
+        if (isNewRoom) {
+          this.capturedInfilRoomIds.push(target.roomId);
+        }
+        const stealthCleanShot = isBlindSpotClean && this.suspicion < 0.4;
+        const rawHeat = stealthCleanShot ? Math.max(14, target.suspicionRisk - 10) : target.suspicionRisk + 26;
+        const mediaSave = recordCapturedNightMedia(this.romanceProgress, {
+          title: nearTargetSecret
+            ? `${target.secretLabel} · ${target.charName}`
+            : `Potret Diam-Diam ${target.charName}`,
+          mediaType: target.mediaType,
+          roomId: target.roomId,
+          targetName: target.charName,
+          baseRewardCoins: Math.round(
+            (nearTargetSecret ? target.baseRewardCoins : Math.round(target.baseRewardCoins * 0.8)) *
+              focusCoinMultiplier
+          ),
+          estimatedViews: Math.round(
+            (nearTargetSecret ? target.estimatedViews : Math.round(target.estimatedViews * 0.85)) *
+              focusCoinMultiplier
+          ),
+          stealthBonus: stealthCleanShot || sweetSpotBonus,
+          slotKey: 'night',
+          suspicionHeat: rawHeat,
+          distancePx: aim?.distancePx,
+          angleDeltaDeg: aim?.angleDeltaDeg,
+          thumbnailDataUrl: dataUrl || undefined,
+        });
+        const stealthSpGain = Math.round(
+          (stealthCleanShot ? 10 : 5) *
+            (this.environment.stealthScoreMultiplier ?? 1.0) *
+            (sweetSpotBonus ? 1.35 : 1.0)
+        );
+        let nextNightProg: RomanceProgressDao = mediaSave.ok ? mediaSave.nextProgress : this.romanceProgress;
+        if (sweetSpotBonus) {
+          const prevCharAff = nextNightProg.affectionMap[target.charId] ?? 30;
+          nextNightProg = {
+            ...nextNightProg,
+            affectionMap: {
+              ...nextNightProg.affectionMap,
+              [target.charId]: Math.min(100, prevCharAff + 6),
+            },
+          };
+        }
+        const fragRes = tryUnlockMemoryFragmentForContext(nextNightProg, target.roomId, target.charId);
+        nextNightProg = fragRes.nextProgress;
+        if (fragRes.unlocked) {
+          this.callbacks.onToast(
+            'Fragmen Memori Terbuka!',
+            `${fragRes.unlocked.title} tersimpan di tab Memori Ponsel.`,
+            'success'
+          );
+        }
+        if (stealthCleanShot || sweetSpotBonus) {
+          nextNightProg = pushCampusGazetteEntry(nextNightProg, {
+            category: 'heist',
+            headline: `SCOOP EKSKLUSIF: Bukti Rahasia ${target.charName} Terekam Tanpa Jejak`,
+            summary: sweetSpotBonus
+              ? 'Jepretan Perfect Timing menghasilkan detail tajam untuk investigasi CaseMap.'
+              : `Foto senyap dari ${target.roomName} meningkatkan pamor CampusTube.`,
+            impactLabel: `+${stealthSpGain} SP${sweetSpotBonus ? ' · Perfect Timing' : ''}`,
+          });
+        }
+        const existingNightArch = nextNightProg.decryptedArchiveIds ?? ['arch_1'];
+        if (!existingNightArch.includes('arch_2')) {
+          nextNightProg = {
+            ...nextNightProg,
+            decryptedArchiveIds: [...existingNightArch, 'arch_2'],
+          };
+        }
+        this.romanceProgress = {
+          ...nextNightProg,
+          stealthPoints: (nextNightProg.stealthPoints ?? 0) + stealthSpGain,
+        };
+        if (
+          (this.romanceProgress.alibiHeatRisk ?? 0) >= 100 &&
+          !this.romanceProgress.consequenceState?.activePenalty
+        ) {
+          const raid = applyEmergencyConsequence(this.romanceProgress, 'heat_raid', this.activeRoomId);
+          this.romanceProgress = raid.nextProgress;
+          this.callbacks.onEmergencyConsequence?.('heat_raid', raid.summary);
+        }
+        saveRomanceProgressDao(this.romanceProgress);
+        if (dataUrl) {
+          this.callbacks.onPhotoCaptured(
+            dataUrl,
+            `${target.roomName} · ${target.charName}`,
+            true
+          );
+        }
+        const shutterNoise = Math.max(
+          0.05,
+          0.26 -
+            (this.romanceProgress.stealthSkills?.silentShutter ?? 0) * 0.05 -
+            (this.romanceProgress.cameraGear.silentShutterLevel ?? 0) * 0.05
+        );
+        if (roomGuard && roomGuard.state !== 'STUNNED' && isBlindSpotClean) {
+          roomGuard.suspicion = Math.min(0.88, roomGuard.suspicion + shutterNoise);
+        }
+        this.missionScore += Math.round((isNewRoom ? (stealthCleanShot ? 280 : 180) : 90) * weatherPhotoMult);
+        this.completeQuest('nq_snap_secret');
+        this.callbacks.onAchievement('ach_first_photo');
+        if (isBlindSpotClean) {
+          const bonusTag =
+            this.environment.bonusLabel && weatherPhotoMult > 1
+              ? ` · ${this.environment.bonusLabel}`
+              : '';
+          this.callbacks.onToast(
+            mediaSave.ok ? `Rahasia ${target.charName} Terekam!` : 'Memori DSLR Penuh!',
+            mediaSave.ok
+              ? `Jarak ${aim?.distancePx ?? 0}px · Sudut ${aim?.angleDeltaDeg ?? 180}° aman · +${stealthSpGain} SP Workshop${bonusTag}!`
+              : `${mediaSave.message} (+${stealthSpGain} SP Workshop)`,
+            mediaSave.ok ? 'success' : 'warning'
+          );
+        }
+      } else {
+        this.callbacks.onToast(
+          'Di Luar Jarak Lensa Kamera',
+          target
+            ? `Jarak ${aim?.distancePx ?? '?'}px > batas lensa ${snapRadius}px. Dekati ${target.secretLabel} atau upgrade Lensa/Night-Vision.`
+            : 'Bobol pintu kamar karakter terlebih dahulu, lalu bidik objek rahasia atau karakter di dalamnya.',
+          'warning'
+        );
+      }
+      this.emitSnapshot();
+      return;
+    }
+
     if (this.missionMode === 'romance_vn') {
       const nearChar = ROMANCE_CHARACTERS.find((c) => {
         const slot = c.schedule[slotKey];
@@ -1351,9 +2175,9 @@ export class GameEngine {
       });
       this.photoCount++;
       if (nearChar) {
-        this.missionScore += 150;
+        this.missionScore += sweetSpotBonus ? 220 : 150;
         const usedFilm = (this.romanceProgress.giftsInventory.instax_film ?? 0) > 0;
-        const affBoost = usedFilm ? 10 : 6;
+        const affBoost = (usedFilm ? 10 : 6) + (sweetSpotBonus ? 6 : 0);
         const nextQuests = this.romanceProgress.completedDateQuests.includes('rq_photo')
           ? this.romanceProgress.completedDateQuests
           : [...this.romanceProgress.completedDateQuests, 'rq_photo'];
@@ -1370,14 +2194,24 @@ export class GameEngine {
           mediaType: 'photo',
           roomId: this.activeRoomId,
           targetName: nearChar.name,
-          baseRewardCoins: 32,
-          estimatedViews: 980,
-          stealthBonus: slotKey === 'night',
+          baseRewardCoins: Math.round(32 * focusCoinMultiplier),
+          estimatedViews: Math.round(980 * focusCoinMultiplier),
+          stealthBonus: slotKey === 'night' || sweetSpotBonus,
           slotKey,
           thumbnailDataUrl: dataUrl || undefined,
         });
         if (mediaSave.ok) {
           updatedProg = mediaSave.nextProgress;
+        }
+        const fragRes = tryUnlockMemoryFragmentForContext(updatedProg, this.activeRoomId, nearChar.id);
+        updatedProg = fragRes.nextProgress;
+        if (sweetSpotBonus) {
+          updatedProg = pushCampusGazetteEntry(updatedProg, {
+            category: 'romance',
+            headline: `LENSA EMAS KAMPUS: Potret Sempurna ${nearChar.name} Viral`,
+            summary: `Jepretan Perfect Timing bersama ${nearChar.name} di ${roomLabel} memikat pembaca Gazette.`,
+            impactLabel: `Afeksi +${affBoost}%`,
+          });
         }
         this.romanceProgress = updatedProg;
         saveRomanceProgressDao(this.romanceProgress);
@@ -1387,11 +2221,21 @@ export class GameEngine {
           this.callbacks.onPhotoCaptured(dataUrl, `${roomLabel} · ${nearChar.name}`, true);
         }
         this.callbacks.onAchievement('ach_first_photo');
-        this.callbacks.onToast(
-          `Foto Kenangan Bersama ${nearChar.name}!`,
-          `Tersimpan ke Album CG & Portal REC (+${affBoost}% Afeksi · Total ${nextAff}%).`,
-          'success'
-        );
+        if (fragRes.unlocked) {
+          this.callbacks.onToast(
+            'Fragmen Memori Terbuka!',
+            `${fragRes.unlocked.title} bisa diputar di Ponsel -> tab Memori.`,
+            'success'
+          );
+        } else {
+          this.callbacks.onToast(
+            sweetSpotBonus
+              ? `PERFECT TIMING! Potret ${nearChar.name}`
+              : `Foto Kenangan Bersama ${nearChar.name}!`,
+            `Tersimpan ke Album CG & Portal REC (+${affBoost}% Afeksi · Total ${nextAff}%).`,
+            'success'
+          );
+        }
       } else {
         this.missionScore += 40;
         const mediaSave = recordCapturedNightMedia(this.romanceProgress, {
@@ -1433,20 +2277,32 @@ export class GameEngine {
 
     if (validEvidence || nearGuard) {
       this.photoCount++;
-      this.missionScore += 120;
+      this.missionScore += Math.round(120 * weatherPhotoMult);
+      const chapterSpGain = Math.round(
+        (validEvidence ? 6 : 3) * (this.environment.stealthScoreMultiplier ?? 1.0)
+      );
       const mediaSave = recordCapturedNightMedia(this.romanceProgress, {
         title: validEvidence ? `Bukti Rahasia · ${roomLabel}` : `Rekaman Patroli · ${roomLabel}`,
         mediaType: validEvidence ? 'video' : 'photo',
         roomId: this.activeRoomId,
         targetName: validEvidence ? 'Dokumen Rahasia' : 'Patroli Keamanan',
-        baseRewardCoins: validEvidence ? 62 : 42,
-        estimatedViews: validEvidence ? 1950 : 1200,
-        stealthBonus: this.suspicion < 0.35,
+        baseRewardCoins: Math.round((validEvidence ? 62 : 42) * focusCoinMultiplier),
+        estimatedViews: Math.round((validEvidence ? 1950 : 1200) * focusCoinMultiplier),
+        stealthBonus: this.suspicion < 0.35 || sweetSpotBonus,
         slotKey,
         thumbnailDataUrl: dataUrl || undefined,
       });
       if (mediaSave.ok) {
-        this.romanceProgress = mediaSave.nextProgress;
+        this.romanceProgress = {
+          ...mediaSave.nextProgress,
+          stealthPoints: (mediaSave.nextProgress.stealthPoints ?? 0) + chapterSpGain,
+        };
+        saveRomanceProgressDao(this.romanceProgress);
+      } else {
+        this.romanceProgress = {
+          ...this.romanceProgress,
+          stealthPoints: (this.romanceProgress.stealthPoints ?? 0) + chapterSpGain,
+        };
         saveRomanceProgressDao(this.romanceProgress);
       }
       if (dataUrl) {
@@ -1459,8 +2315,8 @@ export class GameEngine {
         this.callbacks.onToast(
           'DSLR Capture',
           mediaSave.ok
-            ? 'Foto patroli masuk Portal REC & Galeri CG (+120 poin).'
-            : mediaSave.message,
+            ? `Foto patroli masuk Portal REC (+${chapterSpGain} SP Workshop).`
+            : `${mediaSave.message} (+${chapterSpGain} SP)`,
           mediaSave.ok ? 'info' : 'warning'
         );
       }
@@ -1468,6 +2324,39 @@ export class GameEngine {
       this.callbacks.onToast('DSLR Flash', 'Arahkan lebih dekat ke Dokumen Bukti atau Satpam.', 'warning');
     }
     this.emitSnapshot();
+  }
+
+  public handleCanvasClick(canvasX: number, canvasY: number): void {
+    if (this.phase !== 'PLAYING') return;
+    const vpW = this.canvas?.width ?? 680;
+    const vpH = this.canvas?.height ?? 420;
+    const worldX = canvasX + this.cam.x - vpW / 2;
+    const worldY = canvasY + this.cam.y - vpH / 2;
+
+    if (this.missionMode === 'romance_vn') {
+      const slotKey = getScheduleSlotKey(
+        this.studioPrefs.schedulingEnabled ? this.studioPrefs.timeMinutes : 12 * 60
+      );
+      for (const ch of ROMANCE_CHARACTERS) {
+        const slot = ch.schedule[slotKey];
+        if (slot.roomId === this.activeRoomId && Math.hypot(worldX - slot.x, worldY - slot.y) < 42) {
+          this.callbacks.onTriggerRomanceDialogue?.(ch, slot);
+          return;
+        }
+      }
+      return;
+    }
+
+    if (this.missionMode === 'chapter_1' || this.missionMode === 'daily_challenge') {
+      if (Math.hypot(worldX - 110, worldY - 100) < 42 && Math.hypot(this.player.x - 110, this.player.y - 100) < 110) {
+        this.callbacks.onTriggerDialogue('rina_leader');
+        return;
+      }
+      if (Math.hypot(worldX - 665, worldY - 725) < 42 && Math.hypot(this.player.x - 665, this.player.y - 725) < 110) {
+        this.callbacks.onTriggerDialogue('bima_archivist');
+        return;
+      }
+    }
   }
 
   public triggerContextAction(): void {
@@ -1522,6 +2411,147 @@ export class GameEngine {
         }
         return;
       }
+      const campusVantage = VANTAGE_SPOTS_CATALOG.find(
+        (v) => v.roomId === this.activeRoomId && Math.hypot(p.x - v.x, p.y - v.y) < 56
+      );
+      if (campusVantage) {
+        const res = applyDiscoverVantageSpot(this.romanceProgress, campusVantage.id);
+        this.romanceProgress = res.nextProgress;
+        saveRomanceProgressDao(this.romanceProgress);
+        this.spawnParticles(campusVantage.x, campusVantage.y, 12, '#34d399', 80, 2.8, 0.45);
+        this.playSfx(740, 'triangle', 0.12);
+        this.callbacks.onToast('Titik Pengintaian', res.message, res.alreadyMapped ? 'info' : 'success');
+        this.emitSnapshot();
+        return;
+      }
+      return;
+    }
+
+    if (this.missionMode === 'night_infiltration') {
+      // 0A. Toggle exit locker if currently hidden inside one
+      if (this.isHiddenInLocker) {
+        this.isHiddenInLocker = false;
+        this.playSfx(360, 'sine', 0.08);
+        this.callbacks.onToast('Keluar Loker', 'Kamu kembali keluar dari tempat persembunyian.', 'info');
+        this.emitSnapshot();
+        return;
+      }
+
+      // 0B. Enter hiding locker nearby
+      const nearLocker = this.lockers.find(
+        (lk) => lk.roomId === this.activeRoomId && Math.hypot(p.x - lk.x, p.y - lk.y) < 48
+      );
+      if (nearLocker) {
+        this.isHiddenInLocker = true;
+        this.isSneaking = true;
+        this.suspicion = Math.max(0, this.suspicion - 0.15);
+        this.playSfx(300, 'triangle', 0.09);
+        this.callbacks.onToast(
+          `Bersembunyi: ${nearLocker.label}`,
+          'Terlindung dari sapuan kerucut pandang & CCTV. Tekan [E] lagi untuk keluar.',
+          'success'
+        );
+        this.emitSnapshot();
+        return;
+      }
+
+      // 0C. Multi-floor Ventilation Shaft Shortcut
+      const nearVent = this.vents.find(
+        (vt) => vt.fromRoomId === this.activeRoomId && Math.hypot(p.x - vt.x, p.y - vt.y) < 52
+      );
+      if (nearVent) {
+        this.activeRoomId = nearVent.toRoomId;
+        this.player.x = nearVent.spawnX;
+        this.player.y = nearVent.spawnY;
+        this.doorCooldown = 0.6;
+        this.playSfx(540, 'sine', 0.1);
+        this.spawnParticles(this.player.x, this.player.y, 10, '#38bdf8', 75, 2.5, 0.4);
+        this.callbacks.onToast('Jalur Ventilasi Multi-Lantai', `Menyelinap melalui ${nearVent.label}`, 'success');
+        this.emitSnapshot();
+        return;
+      }
+
+      // 0D. Secret Vantage Spot Mapping
+      const nearVantage = VANTAGE_SPOTS_CATALOG.find(
+        (v) => v.roomId === this.activeRoomId && Math.hypot(p.x - v.x, p.y - v.y) < 52
+      );
+      if (nearVantage) {
+        const res = applyDiscoverVantageSpot(this.romanceProgress, nearVantage.id);
+        this.romanceProgress = res.nextProgress;
+        saveRomanceProgressDao(this.romanceProgress);
+        this.spawnParticles(nearVantage.x, nearVantage.y, 12, '#fbbf24', 85, 2.8, 0.45);
+        this.playSfx(760, 'triangle', 0.12);
+        this.callbacks.onToast(
+          'Pemetaan Titik Intai',
+          res.message,
+          res.alreadyMapped ? 'info' : 'success'
+        );
+        this.emitSnapshot();
+        return;
+      }
+
+      // 1. Locked Door Lockpick Opportunity
+      for (const door of this.doors) {
+        if (
+          door.fromRoomId === this.activeRoomId &&
+          door.requiredFlag &&
+          !this.flags[door.requiredFlag] &&
+          !this.unlockedDoorIds.includes(door.id)
+        ) {
+          const cx = door.x + door.w / 2;
+          const cy = door.y + door.h / 2;
+          if (Math.hypot(p.x - cx, p.y - cy) < 58) {
+            this.phase = 'MINI_GAME';
+            this.callbacks.onTriggerLockpickMiniGame(door);
+            this.emitSnapshot();
+            return;
+          }
+        }
+      }
+
+      // 2. Exit Extraction Point in Koridor Utama (95, 315)
+      if (this.activeRoomId === 'infil_hallway' && Math.hypot(p.x - 95, p.y - 315) < 72) {
+        if (this.capturedInfilRoomIds.length > 0) {
+          if (!this.chaseTriggered) this.callbacks.onAchievement('ach_ghost_clear');
+          this.completeQuest('nq_escape');
+          const extractSp = Math.round(
+            (12 + (!this.chaseTriggered ? 8 : 0)) * (this.environment.stealthScoreMultiplier ?? 1.0)
+          );
+          this.romanceProgress = {
+            ...this.romanceProgress,
+            allowanceCoins: this.romanceProgress.allowanceCoins + 35,
+            campusReputation: Math.min(100, (this.romanceProgress.campusReputation ?? 20) + 4),
+            skillPoints: (this.romanceProgress.skillPoints ?? 0) + 1,
+            stealthPoints: (this.romanceProgress.stealthPoints ?? 0) + extractSp,
+          };
+          saveRomanceProgressDao(this.romanceProgress);
+          this.phase = 'VICTORY';
+          this.callbacks.onMissionVictory({
+            missionMode: this.missionMode,
+            elapsedSec: this.elapsedSec,
+            missionScore: Math.round(
+              (this.missionScore + this.capturedInfilRoomIds.length * 140) *
+                (this.environment.stealthScoreMultiplier ?? 1.0)
+            ),
+            ghostClear: !this.chaseTriggered,
+            scrapEarned: 35,
+          });
+          this.emitSnapshot();
+        } else {
+          this.callbacks.onToast(
+            'Belum Ada Rekaman Rahasia',
+            'Bobol minimal 1 kamar karakter dan potret/rekam rahasia [Space] sebelum kabur!',
+            'warning'
+          );
+        }
+        return;
+      }
+
+      this.callbacks.onToast(
+        'Tips Infiltrasi',
+        'Gunakan [E] untuk Lockpick, Loker Persembunyian, Ventilasi, atau Titik Intai; [Space] untuk memotret; [C] tanam Spy Cam.',
+        'info'
+      );
       return;
     }
 
@@ -1625,12 +2655,23 @@ export class GameEngine {
     if (Math.hypot(p.x - 155, p.y - 620) < 82) {
       if (this.flags.server_decrypted && this.flags.evidence_photographed) {
         if (!this.chaseTriggered) this.callbacks.onAchievement('ach_ghost_clear');
+        const chapterClearSp = Math.round(
+          (10 + (!this.chaseTriggered ? 6 : 0)) * (this.environment.stealthScoreMultiplier ?? 1.0)
+        );
+        this.romanceProgress = {
+          ...this.romanceProgress,
+          stealthPoints: (this.romanceProgress.stealthPoints ?? 0) + chapterClearSp,
+        };
+        saveRomanceProgressDao(this.romanceProgress);
         this.completeQuest('q_extract');
         this.phase = 'VICTORY';
         this.callbacks.onMissionVictory({
           missionMode: this.missionMode,
           elapsedSec: this.elapsedSec,
-          missionScore: this.missionScore + (this.dailyConfig?.scoreBonus ?? 0),
+          missionScore: Math.round(
+            (this.missionScore + (this.dailyConfig?.scoreBonus ?? 0)) *
+              (this.environment.stealthScoreMultiplier ?? 1.0)
+          ),
           ghostClear: !this.chaseTriggered,
           scrapEarned: this.scrapEarned + 30,
         });
@@ -1692,16 +2733,202 @@ export class GameEngine {
     this.obstacles =
       mode === 'romance_vn'
         ? ROMANCE_OBSTACLES
-        : mode === 'chapter_2'
-          ? CH2_OBSTACLES
-          : CH1_OBSTACLES;
+        : mode === 'night_infiltration'
+          ? NIGHT_INFIL_OBSTACLES
+          : mode === 'chapter_2'
+            ? CH2_OBSTACLES
+            : CH1_OBSTACLES;
     const speedMult = this.dailyConfig?.modifier === 'overclocked_patrol' ? 1.25 : 1.0;
 
     if (mode === 'romance_vn') {
       this.guards = [];
       this.cctvs = [];
       this.scraps = [];
+      this.lockers = [];
+      this.vents = [];
       this.bossDrone.active = false;
+      this.decoys = [];
+      this.smokes = [];
+      this.particles = [];
+      this.empWave.active = false;
+      return;
+    }
+
+    if (mode === 'night_infiltration') {
+      this.guards = [
+        {
+          id: 'infil_guard_hall',
+          name: 'Satpam Koridor Kos',
+          roomId: 'infil_hallway',
+          x: 280,
+          y: 165,
+          angle: Math.PI,
+          waypoints: [
+            { x: 295, y: 155 },
+            { x: 295, y: 345 },
+            { x: 145, y: 345 },
+            { x: 145, y: 165 },
+          ],
+          wpIdx: 0,
+          speed: 52,
+          state: 'PATROL',
+          suspicion: 0,
+          stunTimer: 0,
+          investigateTarget: null,
+          investigateTimer: 0,
+        },
+        ...NIGHT_INFILTRATION_TARGETS.map((t) => ({
+          id: `occupant_${t.charId}`,
+          name: `${t.charName} (Penghuni)`,
+          roomId: t.roomId,
+          x: t.charX,
+          y: t.charY,
+          angle: 0,
+          waypoints: [
+            { x: t.charX - 42, y: t.charY },
+            { x: t.charX + 42, y: t.charY },
+            { x: t.charX + 42, y: t.charY + 46 },
+            { x: t.charX - 42, y: t.charY + 46 },
+          ],
+          wpIdx: 0,
+          speed: 36 + t.lockDifficulty * 6,
+          state: 'PATROL' as const,
+          suspicion: 0,
+          stunTimer: 0,
+          investigateTarget: null,
+          investigateTimer: 0,
+        })),
+      ];
+      this.cctvs = [
+        {
+          id: 'cctv_rina',
+          roomId: 'infil_rina_room',
+          x: 1185,
+          y: 55,
+          baseAngle: Math.PI * 0.75,
+          sweepRange: 0.72,
+          sweepSpeed: 1.05,
+          range: 170,
+          fovRad: 0.65,
+          disabledTimer: 0,
+        },
+        {
+          id: 'cctv_kaede',
+          roomId: 'infil_kaede_study',
+          x: 425,
+          y: 445,
+          baseAngle: Math.PI * 0.25,
+          sweepRange: 0.78,
+          sweepSpeed: 1.15,
+          range: 175,
+          fovRad: 0.68,
+          disabledTimer: 0,
+        },
+        {
+          id: 'cctv_kaito',
+          roomId: 'infil_kaito_loft',
+          x: 1185,
+          y: 445,
+          baseAngle: Math.PI * 0.75,
+          sweepRange: 0.8,
+          sweepSpeed: 1.25,
+          range: 180,
+          fovRad: 0.7,
+          disabledTimer: 0,
+        },
+      ];
+      this.bossDrone.active = false;
+      this.scraps = [];
+      this.lockers = [
+        { id: 'locker_hall', roomId: 'infil_hallway', x: 75, y: 80, label: 'Loker Koridor' },
+        { id: 'locker_yuna', roomId: 'infil_yuna_room', x: 438, y: 295, label: 'Lemari Pakaian Yuna' },
+        { id: 'locker_rina', roomId: 'infil_rina_room', x: 1175, y: 295, label: 'Loker Gelap Rina' },
+        { id: 'locker_nadia', roomId: 'infil_nadia_studio', x: 75, y: 745, label: 'Loker Pantry Nadia' },
+        { id: 'locker_kaede', roomId: 'infil_kaede_study', x: 440, y: 745, label: 'Loker Arsip Kaede' },
+        { id: 'locker_kaito', roomId: 'infil_kaito_loft', x: 1175, y: 745, label: 'Box Panggung Kaito' },
+      ];
+      this.vents = [
+        {
+          id: 'vent_hall_yuna',
+          fromRoomId: 'infil_hallway',
+          toRoomId: 'infil_yuna_room',
+          x: 345,
+          y: 72,
+          spawnX: 435,
+          spawnY: 72,
+          label: 'Ventilasi Atap ↔ Kamar Yuna',
+        },
+        {
+          id: 'vent_yuna_hall',
+          fromRoomId: 'infil_yuna_room',
+          toRoomId: 'infil_hallway',
+          x: 435,
+          y: 72,
+          spawnX: 345,
+          spawnY: 72,
+          label: 'Ventilasi ↔ Koridor Utama',
+        },
+        {
+          id: 'vent_hall_nadia',
+          fromRoomId: 'infil_hallway',
+          toRoomId: 'infil_nadia_studio',
+          x: 335,
+          y: 365,
+          spawnX: 335,
+          spawnY: 452,
+          label: 'Saluran Bawah ↔ Studio Nadia',
+        },
+        {
+          id: 'vent_nadia_hall',
+          fromRoomId: 'infil_nadia_studio',
+          toRoomId: 'infil_hallway',
+          x: 335,
+          y: 452,
+          spawnX: 335,
+          spawnY: 365,
+          label: 'Saluran ↔ Koridor Utama',
+        },
+        {
+          id: 'vent_rina_kaito',
+          fromRoomId: 'infil_rina_room',
+          toRoomId: 'infil_kaito_loft',
+          x: 1165,
+          y: 365,
+          spawnX: 1165,
+          spawnY: 452,
+          label: 'Corong Atap ↔ Loteng Kaito',
+        },
+        {
+          id: 'vent_kaito_rina',
+          fromRoomId: 'infil_kaito_loft',
+          toRoomId: 'infil_rina_room',
+          x: 1165,
+          y: 452,
+          spawnX: 1165,
+          spawnY: 365,
+          label: 'Corong Atap ↔ Kamar Rina',
+        },
+        {
+          id: 'vent_nadia_kaede',
+          fromRoomId: 'infil_nadia_studio',
+          toRoomId: 'infil_kaede_study',
+          x: 345,
+          y: 745,
+          spawnX: 435,
+          spawnY: 745,
+          label: 'Saluran Bawah ↔ Perpus Kaede',
+        },
+        {
+          id: 'vent_kaede_nadia',
+          fromRoomId: 'infil_kaede_study',
+          toRoomId: 'infil_nadia_studio',
+          x: 435,
+          y: 745,
+          spawnX: 345,
+          spawnY: 745,
+          label: 'Saluran Bawah ↔ Studio Nadia',
+        },
+      ];
       this.decoys = [];
       this.smokes = [];
       this.particles = [];
@@ -1933,6 +3160,11 @@ export class GameEngine {
       ];
     }
 
+    this.guards.forEach((g, idx) => {
+      g.persona = this.personaOverrides[g.id] ?? assignDefaultGuardPersona(g.id, idx);
+      g.pauseTimer = 0;
+    });
+
     this.decoys = [];
     this.smokes = [];
     this.particles = [];
@@ -1950,11 +3182,43 @@ export class GameEngine {
       return;
     }
 
-    const dt = Math.min(0.055, Math.max(0.008, elapsedFrameMs / 1000));
+    const rawDt = Math.min(0.055, Math.max(0.008, elapsedFrameMs / 1000));
+    const worldTimeScale = this.viewfinderActive && this.phase === 'PLAYING' ? 0.35 : 1.0;
+    const dt = rawDt * worldTimeScale;
     this.lastTime = now;
 
+    // Smooth cinematic camera zoom, Viewfinder duration timer & shutter blade animation (runs on real frame time)
+    const targetZoom = this.viewfinderActive && this.phase === 'PLAYING' ? 1.36 : 1.0;
+    this.viewfinderZoom += (targetZoom - this.viewfinderZoom) * Math.min(1, rawDt * 7.5);
+    if (this.viewfinderActive && this.phase === 'PLAYING') {
+      this.viewfinderTimeLeftSec = Math.max(0, this.viewfinderTimeLeftSec - rawDt);
+      this.lensOscPhase += rawDt * 2.6;
+      this.lensFocusValue = Math.round(50 + Math.sin(this.lensOscPhase) * 44);
+      if (this.viewfinderTimeLeftSec <= 0) {
+        this.toggleViewfinder(false);
+        this.callbacks.onToast(
+          'Durasi Lensa Viewfinder Selesai',
+          'Upgrade Lensa Viewfinder di Workshop Ponsel untuk memperlama mode slow-motion.',
+          'info'
+        );
+      }
+    }
+    if (this.stealthQteCooldown > 0 && this.phase === 'PLAYING') {
+      this.stealthQteCooldown = Math.max(0, this.stealthQteCooldown - rawDt);
+    }
+    if (this.shutterAnimProgress > 0) {
+      this.shutterAnimProgress = Math.max(0, this.shutterAnimProgress - rawDt * 3.6);
+    }
+    if (this.ghostReplayEnabled && this.ghostFrames.length > 0 && this.phase === 'PLAYING') {
+      this.ghostFrameAcc += rawDt;
+      if (this.ghostFrameAcc >= 0.2) {
+        this.ghostFrameAcc -= 0.2;
+        this.ghostFrameIdx = (this.ghostFrameIdx + 1) % this.ghostFrames.length;
+      }
+    }
+
     this.fpsFrames++;
-    this.fpsAcc += dt;
+    this.fpsAcc += rawDt;
     if (this.fpsAcc >= 0.45) {
       this.telemetry.fps = Math.round(this.fpsFrames / this.fpsAcc);
       this.telemetry.frameTimeMs = Number((elapsedFrameMs).toFixed(1));
@@ -1963,7 +3227,7 @@ export class GameEngine {
     }
 
     if (this.shakeTrauma > 0) {
-      this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 1.9);
+      this.shakeTrauma = Math.max(0, this.shakeTrauma - rawDt * 1.9);
     }
 
     // Update particles
@@ -1989,7 +3253,7 @@ export class GameEngine {
     }
 
     const effTimeMinutes =
-      this.dailyConfig?.modifier === 'blackout_night'
+      this.dailyConfig?.modifier === 'blackout_night' || this.missionMode === 'night_infiltration'
         ? 120
         : prefs.schedulingEnabled
           ? prefs.timeMinutes
@@ -2042,8 +3306,33 @@ export class GameEngine {
             timeMinutes: nextTime,
           };
           const nextSlot = getScheduleSlotKey(nextTime);
-          if (this.missionMode === 'romance_vn' && prevSlot !== nextSlot) {
-            this.callbacks.onTimeSlotOrRoomSync?.(nextSlot, this.activeRoomId);
+          if (prevSlot !== nextSlot) {
+            if (this.missionMode === 'romance_vn') {
+              this.callbacks.onTimeSlotOrRoomSync?.(nextSlot, this.activeRoomId);
+            }
+            if (this.environment.autoWeatherEnabled) {
+              const slotWeather = computeSlotWeather(this.romanceProgress.dayCount, nextSlot);
+              if (slotWeather !== this.environment.weather) {
+                this.setWeatherOverride(slotWeather, true);
+              }
+            }
+          }
+        }
+      }
+
+      // Dynamic Weather & Random Power Blackout Simulation
+      if (this.environment.blackoutActive && this.environment.blackoutSecondsLeft > 0) {
+        this.environment.blackoutSecondsLeft = Math.max(0, this.environment.blackoutSecondsLeft - dt);
+        if (this.environment.blackoutSecondsLeft <= 0 && this.dailyConfig?.modifier !== 'blackout_night') {
+          this.toggleBlackout(false);
+        }
+      }
+      if (this.environment.autoWeatherEnabled) {
+        this.weatherShiftAcc += dt;
+        if (this.weatherShiftAcc >= 24) {
+          this.weatherShiftAcc = 0;
+          if (!this.environment.blackoutActive && this.missionMode !== 'romance_vn' && Math.random() < 0.25) {
+            this.toggleBlackout(true);
           }
         }
       }
@@ -2058,6 +3347,11 @@ export class GameEngine {
       if (this.keys['w'] || this.keys['arrowup']) dy -= 1;
       if (this.keys['s'] || this.keys['arrowdown']) dy += 1;
 
+      if (this.isHiddenInLocker) {
+        dx = 0;
+        dy = 0;
+      }
+
       const mag = Math.hypot(dx, dy);
       if (mag > 1) {
         dx /= mag;
@@ -2069,6 +3363,7 @@ export class GameEngine {
       this.player.vy = dy * spd;
 
       if (mag > 0.15) {
+        this.lastFacingAngle = Math.atan2(dy, dx);
         this.dustCooldown -= dt;
         if (this.dustCooldown <= 0) {
           this.dustCooldown = this.isSneaking ? 0.42 : 0.22;
@@ -2118,11 +3413,23 @@ export class GameEngine {
             this.player.y >= door.y &&
             this.player.y <= door.y + door.h
           ) {
+            const consequenceLocked =
+              this.romanceProgress.consequenceState?.lockedRooms?.includes(door.toRoomId) ?? false;
             const isUnlocked =
-              !door.requiredFlag ||
-              Boolean(this.flags[door.requiredFlag]) ||
-              this.unlockedDoorIds.includes(door.id);
-            if (!isUnlocked) {
+              !consequenceLocked &&
+              (!door.requiredFlag ||
+                Boolean(this.flags[door.requiredFlag]) ||
+                this.unlockedDoorIds.includes(door.id));
+            if (consequenceLocked) {
+              this.callbacks.onToast(
+                'Ruangan Disegel (Penalti Darurat)',
+                this.romanceProgress.consequenceState?.recoveryObjective ||
+                  'Selesaikan status penalti di Ponsel In-Game untuk membuka akses ruangan ini.',
+                'warning'
+              );
+              this.playSfx(185, 'sawtooth', 0.11);
+              this.doorCooldown = 1.0;
+            } else if (!isUnlocked) {
               this.callbacks.onToast(
                 this.t('Pintu Terkunci', 'Door Locked'),
                 this.t(
@@ -2155,23 +3462,31 @@ export class GameEngine {
         if (this.empWave.r >= this.empWave.maxR) this.empWave.active = false;
       }
 
-      const playerInSmoke = this.smokes.some(
-        (sm) => Math.hypot(this.player.x - sm.x, this.player.y - sm.y) <= sm.radius
-      );
+      const playerInSmoke =
+        this.isHiddenInLocker ||
+        this.smokes.some((sm) => Math.hypot(this.player.x - sm.x, this.player.y - sm.y) <= sm.radius);
 
       // CCTVs
       let maxSusp = 0;
       const roniBonus = (this.npcAffection.guard_roni ?? 25) >= 50 ? 0.78 : 1.0;
       const blackoutRateMult = this.dailyConfig?.modifier === 'blackout_night' ? 1.25 : 1.0;
       const effStats = getEffectiveStudentStats(this.romanceProgress);
-      const skillSuspicionMult = Math.max(0.35, 1 - effStats.suspicionReductionPct / 100);
+      const aliasSuspMult =
+        this.romanceProgress.activeAliasId === 'stealth_operative'
+          ? 0.75
+          : this.romanceProgress.activeAliasId === 'formal_rep'
+            ? 0.85
+            : 1.0;
+      const skillSuspicionMult =
+        Math.max(0.35, 1 - effStats.suspicionReductionPct / 100) * aliasSuspMult;
+      const envMods = getEnvironmentModifiers(this.environment.weather, this.environment.blackoutActive);
 
       for (const c of this.cctvs) {
         if (c.disabledTimer > 0) {
           c.disabledTimer = Math.max(0, c.disabledTimer - dt);
         } else if (c.roomId === this.activeRoomId && !playerInSmoke) {
           const curAngle = c.baseAngle + Math.sin((now / 1000) * c.sweepSpeed) * c.sweepRange;
-          const effRange = c.range * lighting.visionRangeMultiplier;
+          const effRange = c.range * lighting.visionRangeMultiplier * envMods.visionMultiplier;
           const dToP = Math.hypot(this.player.x - c.x, this.player.y - c.y);
           if (dToP <= effRange) {
             let diff = Math.abs(Math.atan2(this.player.y - c.y, this.player.x - c.x) - curAngle);
@@ -2183,7 +3498,12 @@ export class GameEngine {
                 nearest.suspicion = Math.min(
                   1.0,
                   nearest.suspicion +
-                    0.92 * lighting.detectionRateMultiplier * blackoutRateMult * skillSuspicionMult * dt
+                    0.92 *
+                      lighting.detectionRateMultiplier *
+                      envMods.detectionRateMultiplier *
+                      blackoutRateMult *
+                      skillSuspicionMult *
+                      dt
                 );
                 nearest.investigateTarget = { x: this.player.x, y: this.player.y };
                 nearest.investigateTimer = 4.0;
@@ -2217,7 +3537,7 @@ export class GameEngine {
 
           if (this.bossDrone.roomId === this.activeRoomId && !playerInSmoke) {
             const distP = Math.hypot(this.player.x - this.bossDrone.x, this.player.y - this.bossDrone.y);
-            if (distP <= this.bossDrone.laserRange) {
+            if (distP <= this.bossDrone.laserRange * envMods.visionMultiplier) {
               const pAng = Math.atan2(this.player.y - this.bossDrone.y, this.player.x - this.bossDrone.x);
               let d1 = Math.abs(pAng - this.bossDrone.angle);
               while (d1 > Math.PI) d1 = Math.abs(Math.PI * 2 - d1);
@@ -2227,7 +3547,7 @@ export class GameEngine {
                 this.bossDrone.state = 'ALERT';
                 maxSusp = Math.min(1.0, Math.max(maxSusp, 0.85));
                 if (distP < 130) {
-                  this.suspicion = Math.min(1.0, this.suspicion + 0.9 * dt);
+                  this.suspicion = Math.min(1.0, this.suspicion + 0.9 * envMods.detectionRateMultiplier * dt);
                   if (this.suspicion >= 0.98) {
                     this.phase = 'GAME_OVER';
                     this.playSfx(130, 'sawtooth', 0.35);
@@ -2246,18 +3566,36 @@ export class GameEngine {
       let primaryGuard = this.guards.find((g) => g.roomId === this.activeRoomId) ?? this.guards[0];
       let primaryOccluded = false;
       let primaryInCone = false;
-      const noiseRadius = Math.max(30, 68 - this.progression.skills.silentStep * 11);
+      const noiseRadius = Math.max(
+        20,
+        Math.round((68 - this.progression.skills.silentStep * 11) * envMods.noiseMultiplier)
+      );
 
-      for (const g of this.guards) {
+      const rumorOverride = this.romanceProgress.rumorPatrolOverride;
+
+      for (let gi = 0; gi < this.guards.length; gi++) {
+        const g = this.guards[gi];
         if (g.state === 'STUNNED') {
           g.stunTimer -= dt;
           if (g.stunTimer <= 0) g.state = 'PATROL';
           continue;
         }
 
+        const personaProfile = getNpcPersonaProfile(
+          g.persona ?? assignDefaultGuardPersona(g.id, gi)
+        );
+        const hasRumorMod = Boolean(rumorOverride && rumorOverride.roomId === g.roomId);
+        const rumorSpeedMult = hasRumorMod && rumorOverride ? rumorOverride.speedMult : 1.0;
+        const baseHalfFov = 0.66 * personaProfile.fovMult;
+        const guardHalfFovRad =
+          hasRumorMod && rumorOverride
+            ? Math.max(0.32, baseHalfFov - (rumorOverride.blindSpotBonusDeg * Math.PI) / 360)
+            : baseHalfFov;
+
         let targetPt = g.waypoints[g.wpIdx];
-        let moveSpd = g.speed;
-        const effViewDist = 175 * lighting.visionRangeMultiplier;
+        let moveSpd = g.speed * rumorSpeedMult * personaProfile.speedMult;
+        const effViewDist =
+          175 * lighting.visionRangeMultiplier * envMods.visionMultiplier * personaProfile.viewDistMult;
 
         if (g.roomId === this.activeRoomId) {
           primaryGuard = g;
@@ -2267,7 +3605,7 @@ export class GameEngine {
           while (angDiff > Math.PI) angDiff = Math.abs(Math.PI * 2 - angDiff);
 
           let blocked = playerInSmoke;
-          if (!blocked && distP <= effViewDist && angDiff <= 0.66) {
+          if (!blocked && distP <= effViewDist && angDiff <= guardHalfFovRad) {
             for (const obs of this.obstacles) {
               const mx = obs.x + obs.w / 2;
               const my = obs.y + obs.h / 2;
@@ -2283,30 +3621,114 @@ export class GameEngine {
             }
           }
 
-          const seen = distP <= effViewDist && angDiff <= 0.66 && !blocked;
-          const heard = !this.isSneaking && distP <= noiseRadius;
+          const seen = distP <= effViewDist && angDiff <= guardHalfFovRad && !blocked;
+          const heard =
+            !this.isSneaking &&
+            !this.isHiddenInLocker &&
+            distP <= noiseRadius * personaProfile.hearingMult;
           primaryOccluded = blocked;
           primaryInCone = seen;
+
+          // Curious persona responds strongly to active Audio Decoys inside radius
+          const activeDecoy = this.decoys[0];
+          if (
+            activeDecoy &&
+            Math.hypot(activeDecoy.x - g.x, activeDecoy.y - g.y) <= personaProfile.decoySensitivityRadius &&
+            !seen
+          ) {
+            g.investigateTarget = { x: activeDecoy.x, y: activeDecoy.y };
+            g.investigateTimer = Math.max(g.investigateTimer, personaProfile.investigateDurationSec);
+          }
 
           if (seen) {
             const rate =
               (this.isSneaking ? 0.58 : 1.24) *
               lighting.detectionRateMultiplier *
+              envMods.detectionRateMultiplier *
               blackoutRateMult *
               roniBonus *
-              skillSuspicionMult;
+              skillSuspicionMult *
+              personaProfile.suspicionRateMult;
             g.suspicion = Math.min(1.0, g.suspicion + rate * dt);
             g.investigateTarget = { x: this.player.x, y: this.player.y };
-            g.investigateTimer = 4.5;
+            g.investigateTimer = personaProfile.investigateDurationSec;
+            g.pauseTimer = 0;
           } else if (heard) {
-            g.suspicion = Math.min(0.85, g.suspicion + 0.55 * dt);
+            g.suspicion = Math.min(0.85, g.suspicion + 0.55 * personaProfile.suspicionRateMult * dt);
             g.investigateTarget = { x: this.player.x, y: this.player.y };
-            g.investigateTimer = 3.5;
+            g.investigateTimer = personaProfile.investigateDurationSec;
+            g.pauseTimer = 0;
           } else {
-            g.suspicion = Math.max(0, g.suspicion - 0.35 * dt);
+            g.suspicion = Math.max(
+              0,
+              g.suspicion - (this.isHiddenInLocker ? 0.55 : 0.35) * personaProfile.suspicionDecayMult * dt
+            );
           }
 
           if (g.suspicion >= 0.96) {
+            if (
+              g.state !== 'CHASE' &&
+              this.stealthQteCooldown <= 0 &&
+              this.callbacks.onTriggerStealthQte
+            ) {
+              this.stealthQteCooldown = 14;
+              this.phase = 'MINI_GAME';
+              this.playSfx(580, 'square', 0.14);
+              this.callbacks.onTriggerStealthQte(
+                `${g.name} memergokimu! Reaksi cepat untuk melumpuhkannya!`,
+                () => {
+                  g.state = 'STUNNED';
+                  g.stunTimer = 4.5;
+                  g.suspicion = 0.24;
+                  this.suspicion = 0.24;
+                  this.romanceProgress = pushCampusGazetteEntry(
+                    {
+                      ...this.romanceProgress,
+                      stealthPoints: (this.romanceProgress.stealthPoints ?? 0) + 10,
+                    },
+                    {
+                      category: 'heist',
+                      headline: 'AKSI KILAT KAMPUS: Penyusup Lolos Dari Sergapan Malam',
+                      summary: `Gerakan refleks cepat berhasil mengecoh ${g.name} tanpa menimbulkan alarm penuh.`,
+                      impactLabel: '+10 SP · Patroli Lumpuh 4.5d',
+                    }
+                  );
+                  saveRomanceProgressDao(this.romanceProgress);
+                  this.phase = 'PLAYING';
+                  this.callbacks.onToast(
+                    'Stealth QTE Berhasil!',
+                    `${g.name} dilumpuhkan 4.5 detik (+10 SP).`,
+                    'success'
+                  );
+                  this.emitSnapshot();
+                },
+                () => {
+                  this.chaseTriggered = true;
+                  g.state = 'CHASE';
+                  g.suspicion = 1.0;
+                  this.triggerShake(0.45);
+                  this.callbacks.onRiskFxTriggered?.('tense_shutter');
+                  this.romanceProgress = pushCampusGazetteEntry(
+                    {
+                      ...this.romanceProgress,
+                      exposureRate: Math.min(100, (this.romanceProgress.exposureRate ?? 18) + 12),
+                    },
+                    {
+                      category: 'blunder',
+                      headline: 'KEJARAN MALAM: Patroli Mengidentifikasi Sosok Misterius',
+                      summary: `${g.name} memicu pengejaran setelah penyusup gagal menghindari sorotan senter.`,
+                      impactLabel: 'Kecurigaan +12% · CHASE',
+                    }
+                  );
+                  saveRomanceProgressDao(this.romanceProgress);
+                  this.phase = 'PLAYING';
+                  this.emitSnapshot();
+                }
+              );
+              this.emitSnapshot();
+              break;
+            }
+
             if (g.state !== 'CHASE') {
               this.chaseTriggered = true;
               this.triggerShake(0.38);
@@ -2314,9 +3736,35 @@ export class GameEngine {
               this.spawnParticles(g.x, g.y, 10, '#f43f5e', 90, 3, 0.45);
             }
             g.state = 'CHASE';
+            g.pauseTimer = 0;
             targetPt = { x: this.player.x, y: this.player.y };
-            moveSpd = g.speed * 1.48;
+            moveSpd = g.speed * 1.48 * personaProfile.speedMult;
             if (distP < 24) {
+              if (!this.caughtPenaltyApplied) {
+                this.caughtPenaltyApplied = true;
+                this.callbacks.onRiskFxTriggered?.('tense_shutter');
+                if (this.missionMode === 'night_infiltration') {
+                  const roomTarget =
+                    NIGHT_INFILTRATION_TARGETS.find((t) => t.roomId === this.activeRoomId) ??
+                    NIGHT_INFILTRATION_TARGETS[0];
+                  const pen = applyTieredAffectionPenalty(this.romanceProgress, roomTarget.charId, {
+                    source: 'caught_stealth',
+                    reason: `Tertangkap basah menyusup di ${roomTarget.roomName}`,
+                    roomId: this.activeRoomId,
+                    slotKey: 'night',
+                  });
+                  this.romanceProgress = pen.nextProgress;
+                  this.callbacks.onToast('Tertangkap Kamera Malam!', pen.summary, 'warning');
+                }
+                const conseq = applyEmergencyConsequence(
+                  this.romanceProgress,
+                  'patrol_caught',
+                  this.activeRoomId
+                );
+                this.romanceProgress = conseq.nextProgress;
+                saveRomanceProgressDao(this.romanceProgress);
+                this.callbacks.onEmergencyConsequence?.('patrol_caught', conseq.summary);
+              }
               this.phase = 'GAME_OVER';
               this.playSfx(140, 'sawtooth', 0.35);
               this.emitSnapshot();
@@ -2325,27 +3773,34 @@ export class GameEngine {
             g.state = 'INVESTIGATE';
             targetPt = g.investigateTarget;
             g.investigateTimer -= dt;
-            moveSpd = g.speed * 1.12;
+            moveSpd = g.speed * 1.12 * personaProfile.speedMult;
           } else {
             g.state = 'PATROL';
           }
         } else {
-          g.suspicion = Math.max(0, g.suspicion - 0.5 * dt);
+          g.suspicion = Math.max(0, g.suspicion - 0.5 * personaProfile.suspicionDecayMult * dt);
           g.state = 'PATROL';
         }
 
         maxSusp = Math.max(maxSusp, g.suspicion);
+        if ((g.pauseTimer ?? 0) > 0 && g.state === 'PATROL') {
+          g.pauseTimer = Math.max(0, (g.pauseTimer ?? 0) - dt);
+          continue;
+        }
         const toX = targetPt.x - g.x;
         const toY = targetPt.y - g.y;
         const dWp = Math.hypot(toX, toY);
         if (dWp < 8) {
-          if (g.state === 'PATROL') g.wpIdx = (g.wpIdx + 1) % g.waypoints.length;
+          if (g.state === 'PATROL') {
+            g.wpIdx = (g.wpIdx + 1) % g.waypoints.length;
+            g.pauseTimer = personaProfile.waypointPauseSec;
+          }
         } else {
           const desiredAngle = Math.atan2(toY, toX);
           let aDiff = desiredAngle - g.angle;
           while (aDiff > Math.PI) aDiff -= Math.PI * 2;
           while (aDiff < -Math.PI) aDiff += Math.PI * 2;
-          g.angle += aDiff * Math.min(1, dt * 6);
+          g.angle += aDiff * Math.min(1, dt * (personaProfile.id === 'strict' ? 8 : 5.5));
           g.x += (toX / dWp) * moveSpd * dt;
           g.y += (toY / dWp) * moveSpd * dt;
         }
@@ -2391,6 +3846,8 @@ export class GameEngine {
 
       // Context Hint Detection
       let nextHint = '';
+      this.activeVentHint = null;
+      this.activeVantageSpotId = null;
       if (this.missionMode === 'romance_vn') {
         const slotKey = getScheduleSlotKey(effTimeMinutes);
         const nearChar = ROMANCE_CHARACTERS.find((ch) => {
@@ -2400,6 +3857,9 @@ export class GameEngine {
             Math.hypot(this.player.x - slot.x, this.player.y - slot.y) < 72
           );
         });
+        const nearCampusVantage = VANTAGE_SPOTS_CATALOG.find(
+          (v) => v.roomId === this.activeRoomId && Math.hypot(this.player.x - v.x, this.player.y - v.y) < 56
+        );
         if (nearChar) {
           nextHint = this.t(
             `[E] Sapa ${nearChar.name} · [Space] Foto Kenangan`,
@@ -2426,6 +3886,54 @@ export class GameEngine {
             '[E] Teleskop Observatorium (Buka Ending CG)',
             '[E] Observatory Telescope (Unlock Ending CG)'
           );
+        } else if (nearCampusVantage) {
+          this.activeVantageSpotId = nearCampusVantage.id;
+          nextHint = `[E] Petakan Titik Intai: ${nearCampusVantage.title}`;
+        }
+      } else if (this.missionMode === 'night_infiltration') {
+        const lockedDoor = this.doors.find(
+          (d) =>
+            d.fromRoomId === this.activeRoomId &&
+            d.requiredFlag &&
+            !this.flags[d.requiredFlag] &&
+            !this.unlockedDoorIds.includes(d.id) &&
+            Math.hypot(this.player.x - (d.x + d.w / 2), this.player.y - (d.y + d.h / 2)) < 58
+        );
+        const nearLocker = this.lockers.find(
+          (lk) => lk.roomId === this.activeRoomId && Math.hypot(this.player.x - lk.x, this.player.y - lk.y) < 48
+        );
+        const nearVent = this.vents.find(
+          (vt) => vt.fromRoomId === this.activeRoomId && Math.hypot(this.player.x - vt.x, this.player.y - vt.y) < 52
+        );
+        const nearVantage = VANTAGE_SPOTS_CATALOG.find(
+          (v) => v.roomId === this.activeRoomId && Math.hypot(this.player.x - v.x, this.player.y - v.y) < 52
+        );
+        const roomTarget = NIGHT_INFILTRATION_TARGETS.find((t) => t.roomId === this.activeRoomId);
+        const roomGuard = this.guards.find((g) => g.roomId === this.activeRoomId);
+
+        if (this.isHiddenInLocker) {
+          nextHint = '[E] Keluar dari Loker Persembunyian';
+        } else if (nearLocker) {
+          nextHint = `[E] Sembunyi di ${nearLocker.label}`;
+        } else if (nearVent) {
+          this.activeVentHint = nearVent.label;
+          nextHint = `[E] Masuk Ventilasi: ${nearVent.label}`;
+        } else if (nearVantage) {
+          this.activeVantageSpotId = nearVantage.id;
+          nextHint = `[E] Petakan Titik Intai: ${nearVantage.title}`;
+        } else if (lockedDoor) {
+          nextHint = `[E] Bobol Kunci (${lockedDoor.label})`;
+        } else if (this.activeRoomId === 'infil_hallway' && Math.hypot(this.player.x - 95, this.player.y - 315) < 72) {
+          nextHint =
+            this.capturedInfilRoomIds.length > 0
+              ? '[E] Kabur dari Lokasi (+35 Koin & Reputasi)'
+              : 'Rekam minimal 1 kamar rahasia sebelum kabur!';
+        } else if (
+          roomTarget &&
+          (Math.hypot(this.player.x - roomTarget.targetX, this.player.y - roomTarget.targetY) < 148 ||
+            (roomGuard && Math.hypot(this.player.x - roomGuard.x, this.player.y - roomGuard.y) < 148))
+        ) {
+          nextHint = `[Space] Potret/Rekam Rahasia ${roomTarget.charName} · [C] Tanam Spy Cam`;
         }
       } else {
         if (this.scraps.some((s) => !s.collected && Math.hypot(this.player.x - s.x, this.player.y - s.y) < 52)) {
@@ -2543,6 +4051,7 @@ export class GameEngine {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const envMods = getEnvironmentModifiers(this.environment.weather, this.environment.blackoutActive);
     const vpW = canvas.width;
     const vpH = canvas.height;
     const prefs = this.studioPrefs;
@@ -2557,7 +4066,11 @@ export class GameEngine {
     const shakeY = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
 
     ctx.save();
-    ctx.translate(vpW / 2 - this.cam.x + shakeX, vpH / 2 - this.cam.y + shakeY);
+    ctx.translate(vpW / 2, vpH / 2);
+    if (this.viewfinderZoom !== 1.0) {
+      ctx.scale(this.viewfinderZoom, this.viewfinderZoom);
+    }
+    ctx.translate(-this.cam.x + shakeX, -this.cam.y + shakeY);
 
     // Floor grid
     ctx.strokeStyle = '#131b2c';
@@ -2575,17 +4088,28 @@ export class GameEngine {
       ctx.stroke();
     }
 
-    // Rooms
+    // Rooms (Unified Campus Noir / Retro VN visual palette)
     for (const room of this.worldSchema.rooms) {
       const active = room.id === this.activeRoomId;
-      ctx.fillStyle = active ? 'rgba(17, 25, 39, 0.95)' : 'rgba(10, 14, 23, 0.72)';
+      const roomSealed = this.romanceProgress.consequenceState?.lockedRooms?.includes(room.id) ?? false;
+      const isWarmRoom = room.id.includes('dorm') || room.id.includes('cafe') || room.id.includes('nadia');
+      ctx.fillStyle = active
+        ? isWarmRoom
+          ? 'rgba(26, 22, 34, 0.96)'
+          : 'rgba(15, 22, 36, 0.96)'
+        : 'rgba(10, 14, 23, 0.72)';
       ctx.fillRect(room.x, room.y, room.width, room.height);
-      ctx.strokeStyle = active ? room.accent : '#243048';
+      if (active) {
+        ctx.strokeStyle = isWarmRoom ? 'rgba(251, 191, 36, 0.08)' : 'rgba(56, 189, 248, 0.08)';
+        ctx.lineWidth = 6;
+        ctx.strokeRect(room.x + 5, room.y + 5, room.width - 10, room.height - 10);
+      }
+      ctx.strokeStyle = roomSealed ? '#f43f5e' : active ? room.accent : '#243048';
       ctx.lineWidth = active ? 2.5 : 1.5;
       ctx.strokeRect(room.x, room.y, room.width, room.height);
-      ctx.fillStyle = active ? '#e2e8f0' : '#475569';
+      ctx.fillStyle = roomSealed ? '#fda4af' : active ? '#f8fafc' : '#475569';
       ctx.font = '700 12px "Plus Jakarta Sans", sans-serif';
-      ctx.fillText(room.name, room.x + 14, room.y + 24);
+      ctx.fillText(roomSealed ? `${room.name} [TERSEGEL]` : room.name, room.x + 14, room.y + 24);
     }
 
     // Stealth Heatmap
@@ -2638,7 +4162,11 @@ export class GameEngine {
         ctx.fillStyle = unlocked ? '#a7f3d0' : '#fda4af';
         ctx.font = '600 9px monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(unlocked ? door.label : `🔒 ${door.requiredFlag}`, door.x + door.w / 2, door.y - 5);
+        ctx.fillText(
+          unlocked ? door.label : `🔒 Kunci Terkunci [E]`,
+          door.x + door.w / 2,
+          door.y - 5
+        );
       }
     }
     ctx.textAlign = 'left';
@@ -2738,6 +4266,98 @@ export class GameEngine {
           ctx.stroke();
         }
       }
+
+      // Campus Vantage Spots
+      for (const vs of VANTAGE_SPOTS_CATALOG) {
+        if (!vs.roomId.startsWith('campus_')) continue;
+        const mapped = (this.romanceProgress.discoveredVantageIds ?? []).includes(vs.id);
+        ctx.strokeStyle = mapped ? '#34d399' : '#fbbf24';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(vs.x, vs.y, 13, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = mapped ? '#a7f3d0' : '#fde68a';
+        ctx.font = '700 9px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(mapped ? '✓ INTAI' : '◎ TITIK INTAI', vs.x, vs.y - 17);
+      }
+      ctx.textAlign = 'left';
+    } else if (this.missionMode === 'night_infiltration') {
+      // Extraction point at Koridor Utama (95, 315)
+      const escapeReady = this.capturedInfilRoomIds.length > 0;
+      ctx.strokeStyle = escapeReady ? '#34d399' : '#64748b';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(95, 315, 38, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = escapeReady ? '#a7f3d0' : '#94a3b8';
+      ctx.font = '700 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(escapeReady ? 'KABUR [E]' : 'PINTU KELUAR', 95, 319);
+
+      // Hiding Lockers
+      for (const lk of this.lockers) {
+        ctx.fillStyle = this.isHiddenInLocker && lk.roomId === this.activeRoomId ? '#059669' : '#334155';
+        ctx.fillRect(lk.x - 13, lk.y - 13, 26, 26);
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(lk.x - 13, lk.y - 13, 26, 26);
+        ctx.fillStyle = '#cbd5e1';
+        ctx.font = '700 9px monospace';
+        ctx.fillText('LOKER', lk.x, lk.y - 17);
+      }
+
+      // Multi-Floor Ventilation Shafts
+      for (const vt of this.vents) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(vt.x - 12, vt.y - 10, 24, 20);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(vt.x - 12, vt.y - 10, 24, 20);
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = '700 9px monospace';
+        ctx.fillText('VENT [E]', vt.x, vt.y - 14);
+      }
+
+      // Secret Vantage Spots
+      for (const vs of VANTAGE_SPOTS_CATALOG) {
+        if (!vs.roomId.startsWith('infil_')) continue;
+        const mapped = (this.romanceProgress.discoveredVantageIds ?? []).includes(vs.id);
+        ctx.strokeStyle = mapped ? '#34d399' : '#fbbf24';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(vs.x, vs.y, 13, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = mapped ? '#a7f3d0' : '#fde68a';
+        ctx.font = '700 9px monospace';
+        ctx.fillText(mapped ? '✓ INTAI' : '◎ INTAI [E]', vs.x, vs.y - 17);
+      }
+
+      // 5 Character Secret Objects & Contract Target Highlight
+      for (const target of NIGHT_INFILTRATION_TARGETS) {
+        const isCaptured = this.capturedInfilRoomIds.includes(target.roomId);
+        const isContract = this.activeNightTargetRoomId === target.roomId;
+        ctx.strokeStyle = isCaptured ? '#34d399' : isContract ? '#fbbf24' : target.accentColor;
+        ctx.lineWidth = isContract ? 2.5 : 1.8;
+        ctx.beginPath();
+        ctx.arc(target.targetX, target.targetY, isContract ? 22 : 17, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = isCaptured ? '#34d399' : target.accentColor;
+        ctx.fillRect(target.targetX - 11, target.targetY - 9, 22, 18);
+        ctx.fillStyle = isCaptured ? '#a7f3d0' : isContract ? '#fde68a' : '#f8fafc';
+        ctx.font = '700 10px "Plus Jakarta Sans", sans-serif';
+        ctx.fillText(
+          isCaptured
+            ? `✓ ${target.charName}`
+            : isContract
+              ? `★ TARGET: ${target.secretLabel}`
+              : target.secretLabel,
+          target.targetX,
+          target.targetY - 24
+        );
+      }
+      ctx.textAlign = 'left';
     } else {
       // Extraction Zone
       const extractReady = this.flags.server_decrypted && this.flags.evidence_photographed;
@@ -2830,8 +4450,10 @@ export class GameEngine {
     for (const c of this.cctvs) {
       if (c.disabledTimer <= 0) {
         const curAngle = c.baseAngle + Math.sin((now / 1000) * c.sweepSpeed) * c.sweepRange;
-        const effRange = c.range * lighting.visionRangeMultiplier;
-        ctx.fillStyle = 'rgba(251, 191, 36, 0.16)';
+        const effRange = c.range * lighting.visionRangeMultiplier * envMods.visionMultiplier;
+        ctx.fillStyle = this.environment.blackoutActive
+          ? 'rgba(251, 191, 36, 0.08)'
+          : 'rgba(251, 191, 36, 0.16)';
         ctx.beginPath();
         ctx.moveTo(c.x, c.y);
         ctx.arc(c.x, c.y, effRange, curAngle - c.fovRad / 2, curAngle + c.fovRad / 2);
@@ -2849,16 +4471,17 @@ export class GameEngine {
     if (this.bossDrone.active) {
       const b = this.bossDrone;
       if (b.state !== 'DISABLED') {
+        const droneRange = b.laserRange * envMods.visionMultiplier;
         ctx.fillStyle = b.state === 'ALERT' ? 'rgba(244,63,94,0.34)' : 'rgba(251,113,133,0.22)';
         ctx.beginPath();
         ctx.moveTo(b.x, b.y);
-        ctx.arc(b.x, b.y, b.laserRange, b.angle - 0.36, b.angle + 0.36);
+        ctx.arc(b.x, b.y, droneRange, b.angle - 0.36, b.angle + 0.36);
         ctx.closePath();
         ctx.fill();
 
         ctx.beginPath();
         ctx.moveTo(b.x, b.y);
-        ctx.arc(b.x, b.y, b.laserRange, b.angle + Math.PI - 0.36, b.angle + Math.PI + 0.36);
+        ctx.arc(b.x, b.y, droneRange, b.angle + Math.PI - 0.36, b.angle + Math.PI + 0.36);
         ctx.closePath();
         ctx.fill();
       }
@@ -2874,19 +4497,33 @@ export class GameEngine {
       ctx.fillText(`SENTINEL-X (${b.state} · SHD:${b.shieldHp})`, b.x, b.y - 23);
     }
 
-    // Guards
-    const effGuardDist = 175 * lighting.visionRangeMultiplier;
-    for (const g of this.guards) {
+    // Guards with Persona FOV + Persona Tag
+    const baseGuardDist = 175 * lighting.visionRangeMultiplier * envMods.visionMultiplier;
+    const rumorPatrolMod = this.romanceProgress.rumorPatrolOverride;
+    for (let gi = 0; gi < this.guards.length; gi++) {
+      const g = this.guards[gi];
+      const pProfile = getNpcPersonaProfile(g.persona ?? assignDefaultGuardPersona(g.id, gi));
+      const effGuardDist = baseGuardDist * pProfile.viewDistMult;
+      const hasRumorMod = Boolean(rumorPatrolMod && rumorPatrolMod.roomId === g.roomId);
+      const baseHalf = 0.66 * pProfile.fovMult;
+      const drawHalfFov =
+        hasRumorMod && rumorPatrolMod
+          ? Math.max(0.32, baseHalf - (rumorPatrolMod.blindSpotBonusDeg * Math.PI) / 360)
+          : baseHalf;
       if (g.state !== 'STUNNED') {
         ctx.fillStyle =
           g.state === 'CHASE'
             ? 'rgba(244, 63, 94, 0.30)'
             : g.state === 'INVESTIGATE'
               ? 'rgba(251, 191, 36, 0.24)'
-              : 'rgba(56, 189, 248, 0.16)';
+              : pProfile.id === 'strict'
+                ? 'rgba(244, 63, 94, 0.16)'
+                : pProfile.id === 'curious'
+                  ? 'rgba(245, 158, 11, 0.16)'
+                  : 'rgba(56, 189, 248, 0.14)';
         ctx.beginPath();
         ctx.moveTo(g.x, g.y);
-        ctx.arc(g.x, g.y, effGuardDist, g.angle - 0.66, g.angle + 0.66);
+        ctx.arc(g.x, g.y, effGuardDist, g.angle - drawHalfFov, g.angle + drawHalfFov);
         ctx.closePath();
         ctx.fill();
       }
@@ -2905,13 +4542,15 @@ export class GameEngine {
             ? '#ef4444'
             : g.state === 'INVESTIGATE'
               ? '#f59e0b'
-              : '#dc2626';
+              : pProfile.accentColor;
       ctx.beginPath();
       ctx.arc(g.x, g.y, 13, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#f8fafc';
       ctx.font = '10px monospace';
-      ctx.fillText(`${g.name} (${g.state})`, g.x, g.y - 18);
+      ctx.textAlign = 'center';
+      ctx.fillText(`${g.name} [${pProfile.shortTag}]`, g.x, g.y - 18);
+      ctx.textAlign = 'left';
     }
 
     // Decoys & Smoke Clouds
@@ -2965,25 +4604,56 @@ export class GameEngine {
       ctx.arc(this.player.x, this.player.y, 26, 0, Math.PI * 2);
       ctx.stroke();
     } else {
-      const noiseR = Math.max(30, 68 - this.progression.skills.silentStep * 11);
-      ctx.strokeStyle = this.isSneaking ? 'rgba(56, 189, 248, 0.35)' : 'rgba(251, 191, 36, 0.35)';
+      const noiseR = Math.max(
+        20,
+        Math.round((68 - this.progression.skills.silentStep * 11) * envMods.noiseMultiplier)
+      );
+      ctx.strokeStyle = this.isSneaking
+        ? 'rgba(56, 189, 248, 0.35)'
+        : this.environment.weather === 'rain'
+          ? 'rgba(56, 189, 248, 0.45)'
+          : 'rgba(251, 191, 36, 0.35)';
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      ctx.arc(this.player.x, this.player.y, this.isSneaking ? 22 : noiseR, 0, Math.PI * 2);
+      ctx.arc(this.player.x, this.player.y, this.isSneaking ? 18 : noiseR, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
     }
 
-    if (lighting.flashlightBoostAlpha > 0.05) {
-      const grad = ctx.createRadialGradient(this.player.x, this.player.y, 10, this.player.x, this.player.y, 135);
-      grad.addColorStop(0, `rgba(224, 242, 254, ${lighting.flashlightBoostAlpha * 0.45})`);
+    if (lighting.flashlightBoostAlpha > 0.05 || this.environment.blackoutActive) {
+      const flashR = this.environment.blackoutActive ? 165 : 135;
+      const flashA = this.environment.blackoutActive ? 0.58 : lighting.flashlightBoostAlpha * 0.45;
+      const grad = ctx.createRadialGradient(this.player.x, this.player.y, 12, this.player.x, this.player.y, flashR);
+      grad.addColorStop(0, `rgba(224, 242, 254, ${flashA})`);
       grad.addColorStop(1, 'rgba(224, 242, 254, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
-      ctx.arc(this.player.x, this.player.y, 135, 0, Math.PI * 2);
+      ctx.arc(this.player.x, this.player.y, flashR, 0, Math.PI * 2);
       ctx.fill();
     }
 
+    // Planted Remote Hidden Spy Cameras
+    for (const sc of this.romanceProgress.hiddenCameras ?? []) {
+      const halfFovRad = ((sc.fovDeg * Math.PI) / 180) * 0.5;
+      if (sc.active && sc.batteryPct > 0) {
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+        ctx.beginPath();
+        ctx.moveTo(sc.x, sc.y);
+        ctx.arc(sc.x, sc.y, 130, sc.angleRad - halfFovRad, sc.angleRad + halfFovRad);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.fillStyle = sc.active ? '#10b981' : '#64748b';
+      ctx.beginPath();
+      ctx.arc(sc.x, sc.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#a7f3d0';
+      ctx.font = '700 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`SPY ${sc.batteryPct}%`, sc.x, sc.y - 9);
+    }
+
+    ctx.globalAlpha = this.isHiddenInLocker ? 0.35 : 1;
     ctx.fillStyle =
       this.missionMode === 'romance_vn'
         ? '#f43f5e'
@@ -2996,6 +4666,13 @@ export class GameEngine {
     ctx.strokeStyle = this.missionMode === 'romance_vn' ? '#ffe4e6' : '#e0f2fe';
     ctx.lineWidth = 2;
     ctx.stroke();
+    ctx.globalAlpha = 1;
+    if (this.isHiddenInLocker) {
+      ctx.fillStyle = '#6ee7b7';
+      ctx.font = '700 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('TERSEMBUNYI', this.player.x, this.player.y - 18);
+    }
 
     // Deadzone Wireframe
     if (dbg.wireframeAndRaycast && prefs.cameraEnabled) {
@@ -3010,6 +4687,37 @@ export class GameEngine {
       ctx.setLineDash([]);
     }
 
+    // Best Stealth Ghost Replay Silhouette
+    if (this.ghostReplayEnabled && this.ghostFrames.length > 0) {
+      const gf = this.ghostFrames[this.ghostFrameIdx % this.ghostFrames.length];
+      ctx.save();
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      const previewEnd = Math.min(this.ghostFrames.length, this.ghostFrameIdx + 12);
+      for (let gi = this.ghostFrameIdx; gi < previewEnd; gi++) {
+        const pt = this.ghostFrames[gi];
+        if (gi === this.ghostFrameIdx) ctx.moveTo(pt.playerX, pt.playerY);
+        else ctx.lineTo(pt.playerX, pt.playerY);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 0.62;
+      ctx.fillStyle = gf.isSneaking ? '#34d399' : '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(gf.playerX, gf.playerY, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ecfdf5';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.font = '700 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#a7f3d0';
+      ctx.fillText(`GHOST #${this.ghostFrameIdx + 1}`, gf.playerX, gf.playerY - 17);
+      ctx.restore();
+    }
+
     ctx.textAlign = 'left';
     ctx.restore();
 
@@ -3019,6 +4727,48 @@ export class GameEngine {
       ctx.globalAlpha = lighting.overlayAlpha * 0.62;
       ctx.fillRect(0, 0, vpW, vpH);
       ctx.globalAlpha = 1;
+    }
+
+    // Power Blackout Darkness & Spotlight Mask
+    if (this.environment.blackoutActive) {
+      const pScreenX = vpW / 2 + (this.player.x - this.cam.x);
+      const pScreenY = vpH / 2 + (this.player.y - this.cam.y);
+      const mask = ctx.createRadialGradient(pScreenX, pScreenY, 45, pScreenX, pScreenY, 210);
+      mask.addColorStop(0, 'rgba(2, 6, 23, 0.08)');
+      mask.addColorStop(0.55, 'rgba(2, 6, 23, 0.56)');
+      mask.addColorStop(1, 'rgba(2, 6, 23, 0.84)');
+      ctx.fillStyle = mask;
+      ctx.fillRect(0, 0, vpW, vpH);
+    }
+
+    // Dynamic Weather Particle Overlays (Rain / Fog)
+    if (this.environment.weather === 'rain') {
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.34)';
+      ctx.lineWidth = 1.1;
+      const tShift = (now * 0.45) % 40;
+      ctx.beginPath();
+      for (let rx = -40; rx < vpW + 40; rx += 28) {
+        for (let ry = -40; ry < vpH + 40; ry += 42) {
+          const sx = rx + ((ry * 7) % 19) - tShift * 0.45;
+          const sy = ry + tShift;
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(sx - 6, sy + 14);
+        }
+      }
+      ctx.stroke();
+    } else if (this.environment.weather === 'fog') {
+      const drift = Math.sin(now / 1800) * 32;
+      const fogGrad = ctx.createLinearGradient(0, 0, vpW, vpH);
+      fogGrad.addColorStop(0, 'rgba(203, 213, 225, 0.20)');
+      fogGrad.addColorStop(0.5, 'rgba(148, 163, 184, 0.28)');
+      fogGrad.addColorStop(1, 'rgba(226, 232, 240, 0.18)');
+      ctx.fillStyle = fogGrad;
+      ctx.fillRect(0, 0, vpW, vpH);
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.08)';
+      ctx.beginPath();
+      ctx.ellipse(vpW * 0.3 + drift, vpH * 0.35, 190, 75, 0, 0, Math.PI * 2);
+      ctx.ellipse(vpW * 0.72 - drift, vpH * 0.68, 210, 82, 0, 0, Math.PI * 2);
+      ctx.fill();
     }
 
     // GLSL Shader Overlay
@@ -3045,6 +4795,70 @@ export class GameEngine {
         ctx.fillStyle = vig;
         ctx.fillRect(0, 0, vpW, vpH);
       }
+    }
+
+    // Cinematic Camera Viewfinder Tactical HUD Overlay
+    if (this.viewfinderActive || this.viewfinderZoom > 1.04) {
+      const alpha = Math.min(1, Math.max(0, (this.viewfinderZoom - 1.0) / 0.36));
+      const inFocus = this.isLensInSweetSpot();
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      // Subtle vignette frame
+      ctx.strokeStyle = inFocus ? 'rgba(52, 211, 153, 0.78)' : 'rgba(56, 189, 248, 0.78)';
+      ctx.lineWidth = 2;
+      const pad = 18;
+      const bLen = 28;
+      // Top-left, top-right, bottom-left, bottom-right brackets
+      ctx.beginPath();
+      ctx.moveTo(pad, pad + bLen); ctx.lineTo(pad, pad); ctx.lineTo(pad + bLen, pad);
+      ctx.moveTo(vpW - pad - bLen, pad); ctx.lineTo(vpW - pad, pad); ctx.lineTo(vpW - pad, pad + bLen);
+      ctx.moveTo(pad, vpH - pad - bLen); ctx.lineTo(pad, vpH - pad); ctx.lineTo(pad + bLen, vpH - pad);
+      ctx.moveTo(vpW - pad - bLen, vpH - pad); ctx.lineTo(vpW - pad, vpH - pad); ctx.lineTo(vpW - pad, vpH - pad - bLen);
+      ctx.stroke();
+
+      // Rule of thirds lines
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(vpW / 3, pad); ctx.lineTo(vpW / 3, vpH - pad);
+      ctx.moveTo((vpW * 2) / 3, pad); ctx.lineTo((vpW * 2) / 3, vpH - pad);
+      ctx.moveTo(pad, vpH / 3); ctx.lineTo(vpW - pad, vpH / 3);
+      ctx.moveTo(pad, (vpH * 2) / 3); ctx.lineTo(vpW - pad, (vpH * 2) / 3);
+      ctx.stroke();
+
+      // Center pulsing Perfect Timing reticle
+      const pulse = Math.sin(this.lensOscPhase * 2) * 3;
+      ctx.strokeStyle = inFocus ? '#34d399' : '#fbbf24';
+      ctx.lineWidth = inFocus ? 2.4 : 1.6;
+      ctx.beginPath();
+      ctx.arc(vpW / 2, vpH / 2, (inFocus ? 24 : 33) + pulse, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.font = '700 11px monospace';
+      ctx.fillStyle = '#f43f5e';
+      ctx.fillText(`REC ● SLOW-MO 0.35x · ${this.viewfinderTimeLeftSec.toFixed(1)}s`, pad + 10, pad + 20);
+      ctx.fillStyle = inFocus ? '#34d399' : '#fde68a';
+      ctx.textAlign = 'right';
+      ctx.fillText(
+        inFocus
+          ? `PERFECT TIMING! TEKAN [SPACE]`
+          : `FOKUS ${this.lensFocusValue}/${this.lensTargetFocus} · TUNGGU HIJAU`,
+        vpW - pad - 10,
+        pad + 20
+      );
+      ctx.textAlign = 'left';
+      ctx.restore();
+    }
+
+    // Mechanical Shutter Blade Animation
+    if (this.shutterAnimProgress > 0) {
+      const bladeFactor = Math.sin(this.shutterAnimProgress * Math.PI);
+      const bladeH = (vpH / 2) * bladeFactor;
+      ctx.save();
+      ctx.fillStyle = '#020617';
+      ctx.fillRect(0, 0, vpW, bladeH);
+      ctx.fillRect(0, vpH - bladeH, vpW, bladeH);
+      ctx.restore();
     }
   }
 
@@ -3089,6 +4903,54 @@ export class GameEngine {
       } catch {
         // ignore unsupported vibration API
       }
+    }
+  }
+
+  private playShutterSfx(): void {
+    if (this.studioPrefs.muted) return;
+    const vol = this.studioPrefs.masterVolume * this.studioPrefs.sfxVolume * 0.22;
+    if (vol <= 0.002) return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+
+      // Stage 1: Mechanical mirror click (noise burst)
+      const bufferSize = Math.floor(ctx.sampleRate * 0.045);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.22));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(2400, now);
+      const gain1 = ctx.createGain();
+      gain1.gain.setValueAtTime(vol, now);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      noise.connect(filter);
+      filter.connect(gain1);
+      gain1.connect(ctx.destination);
+      noise.start(now);
+
+      // Stage 2: Second curtain clack 28ms later
+      const osc = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1180, now + 0.028);
+      osc.frequency.exponentialRampToValueAtTime(290, now + 0.085);
+      gain2.gain.setValueAtTime(vol * 0.7, now + 0.028);
+      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      osc.connect(gain2);
+      gain2.connect(ctx.destination);
+      osc.start(now + 0.028);
+      osc.stop(now + 0.095);
+    } catch {
+      // ignore audio policy
     }
   }
 

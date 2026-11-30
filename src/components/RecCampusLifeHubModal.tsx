@@ -5,32 +5,46 @@ import {
   CheckCircle2,
   ChefHat,
   Coffee,
+  Crown,
   Flame,
+  Footprints,
   Home,
+  ShieldCheck,
   ShoppingBag,
   Sparkles,
+  Swords,
   UserCheck,
   Wrench,
   X,
   Zap,
 } from 'lucide-react';
+import { COMBAT_ENEMY_POOL, JOGGING_ROUTES } from '../engine/TurnCombatEngine';
 import { RetroAudioController } from '../engine/RetroAudioController';
 import { TimeSlotKey } from '../engine/VisualNovelRelationshipEngine';
 import {
+  DaytimeAlibiMethod,
   applyBuyDailySupply,
   applyBuyOrEquipAccessory,
+  applyDaytimeAlibiAction,
   applyExtendRentGrace,
+  applyPartTimeShift,
   applyPayRent,
+  applyUpgradeVipContract,
   applyUseDailySupply,
+  getActiveRumorDef,
   getEffectiveStudentStats,
+  getStatLevel,
+  getVipTierDef,
 } from '../engine/RecLifeCycleManager';
 import {
   CHARACTER_ACCESSORIES,
   DAILY_SUPPLY_ITEMS,
+  DIARY_CLUES_CATALOG,
   RomanceProgressDao,
+  VIP_CONTRACT_TIERS,
 } from '../types/studioGameSchema';
 
-type HubTab = 'rent_stats' | 'cafe_cook' | 'shop_acc';
+type HubTab = 'rent_stats' | 'alibi' | 'parttime_jobs' | 'cafe_cook' | 'shop_acc' | 'jogging_combat';
 
 interface RecCampusLifeHubModalProps {
   isOpen: boolean;
@@ -38,6 +52,7 @@ interface RecCampusLifeHubModalProps {
   slotKey: TimeSlotKey;
   audioController?: RetroAudioController;
   onUpdateProgress: (next: RomanceProgressDao) => void;
+  onOpenJoggingCombat?: (enemyId?: string) => void;
   onToast: (title: string, detail: string, tone: 'info' | 'success' | 'warning') => void;
   onClose: () => void;
 }
@@ -63,6 +78,7 @@ export const RecCampusLifeHubModal: React.FC<RecCampusLifeHubModalProps> = ({
   slotKey,
   audioController,
   onUpdateProgress,
+  onOpenJoggingCombat,
   onToast,
   onClose,
 }) => {
@@ -114,6 +130,8 @@ export const RecCampusLifeHubModal: React.FC<RecCampusLifeHubModalProps> = ({
 
   const daysUntilRent = progress.rentState.dueDayCount - progress.dayCount;
   const equippedAcc = CHARACTER_ACCESSORIES.find((a) => a.id === progress.equippedAccessoryId);
+  const currentVip = getVipTierDef(progress.rentState.vipTier);
+  const activeRumor = getActiveRumorDef(progress);
 
   const handlePayRent = () => {
     const res = applyPayRent(progress);
@@ -323,7 +341,10 @@ export const RecCampusLifeHubModal: React.FC<RecCampusLifeHubModalProps> = ({
           {(
             [
               { id: 'rent_stats', label: 'Sewa Kos, Stat & Kebersihan', icon: Home },
+              { id: 'alibi', label: `Alibi Siang (Heat ${progress.alibiHeatRisk ?? 0}%)`, icon: ShieldCheck },
+              { id: 'parttime_jobs', label: 'Kerja Paruh Waktu (Sewa Kos)', icon: Zap },
               { id: 'cafe_cook', label: 'Kerja Kafe & Mini-Game Masak', icon: ChefHat },
+              { id: 'jogging_combat', label: 'Jogging & Kombat Turn-Based', icon: Swords },
               { id: 'shop_acc', label: 'Toko Harian & Aksesori', icon: ShoppingBag },
             ] as const
           ).map((tab) => {
@@ -415,6 +436,65 @@ export const RecCampusLifeHubModal: React.FC<RecCampusLifeHubModalProps> = ({
                     Perpanjang +2 Hari (-20⚡)
                   </button>
                 </div>
+
+                {/* 4-Tier VIP Contract Selector */}
+                <div className="pt-3 border-t border-[#1e283b] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-amber-300">
+                      <Crown className="w-3.5 h-3.5" />
+                      Kontrak VIP Kos: {currentVip.name} (+¢{currentVip.dailyCoinBonus}/hari)
+                    </span>
+                    <span className="text-sky-300">
+                      Reputasi Kampus: {progress.campusReputation}/100
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {VIP_CONTRACT_TIERS.map((tier) => {
+                      const isCurrent = progress.rentState.vipTier === tier.id;
+                      const unlockedRep = progress.campusReputation >= tier.minReputation;
+                      return (
+                        <button
+                          key={tier.id}
+                          type="button"
+                          disabled={isCurrent}
+                          onClick={() => {
+                            const res = applyUpgradeVipContract(progress, tier.id);
+                            audioController?.playMenuSelect(res.ok ? 'confirm' : 'back');
+                            if (res.ok) {
+                              audioController?.playEventFanfare();
+                              onUpdateProgress(res.nextProgress);
+                            }
+                            onToast(
+                              res.ok ? 'Kontrak VIP Aktif!' : 'Belum Memenuhi Syarat',
+                              res.message,
+                              res.ok ? 'success' : 'warning'
+                            );
+                          }}
+                          className={`p-2 border text-left transition-colors ${
+                            isCurrent
+                              ? 'bg-amber-500/20 border-amber-400 text-amber-100'
+                              : unlockedRep
+                                ? 'bg-[#121826] hover:bg-[#1a2236] border-[#293650] text-slate-200'
+                                : 'bg-[#0d111a] border-[#1d2536] text-slate-500'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-[11px] font-bold">
+                            <span>{tier.name}</span>
+                            <span className="font-mono text-emerald-300">+¢{tier.dailyCoinBonus}/h</span>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                            {isCurrent
+                              ? 'AKTIF'
+                              : `Rep ≥${tier.minReputation} · Aktivasi ¢${tier.activationCost}`}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="text-[10px] font-mono text-purple-300 bg-[#121826] border border-purple-500/30 px-2.5 py-1.5">
+                    Rumor Malam Aktif: {activeRumor.title} ({activeRumor.targetRoomLabel} · x{activeRumor.viewMultiplier})
+                  </div>
+                </div>
               </div>
 
               {/* Student Stats INT / DEX / CHM */}
@@ -470,6 +550,9 @@ export const RecCampusLifeHubModal: React.FC<RecCampusLifeHubModalProps> = ({
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <div>
                           <span className="font-semibold text-slate-200">{row.label}</span>
+                          <span className="ml-1.5 text-[10px] font-mono text-sky-300">
+                            Lv.{getStatLevel(row.eff)}
+                          </span>
                           <span className="ml-2 text-[10px] text-slate-400">{row.hint}</span>
                         </div>
                         <div className="flex items-center gap-2">
@@ -552,6 +635,269 @@ export const RecCampusLifeHubModal: React.FC<RecCampusLifeHubModalProps> = ({
                       </button>
                     );
                   })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'alibi' && (
+            <div className="space-y-4">
+              <div className="p-4 bg-[#0b0f18] border border-[#243048] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e283b] pb-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <ShieldCheck className="w-4 h-4 text-sky-400" />
+                    <span>Sistem Alibi Siang Hari · Peredam Heat Kampus</span>
+                  </div>
+                  <span
+                    className={`text-xs font-mono tabular-nums px-2 py-0.5 border ${
+                      (progress.alibiHeatRisk ?? 0) >= 60
+                        ? 'bg-rose-950/60 border-rose-400 text-rose-200'
+                        : (progress.alibiHeatRisk ?? 0) >= 25
+                          ? 'bg-amber-950/60 border-amber-400 text-amber-200'
+                          : 'bg-emerald-950/60 border-emerald-400 text-emerald-200'
+                    }`}
+                  >
+                    Heat Aktif: {progress.alibiHeatRisk ?? 0}%
+                  </span>
+                </div>
+
+                <div className="h-2.5 bg-[#161d2b] border border-[#243048] overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      (progress.alibiHeatRisk ?? 0) >= 60
+                        ? 'bg-rose-500'
+                        : (progress.alibiHeatRisk ?? 0) >= 25
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400'
+                    }`}
+                    style={{ width: `${Math.min(100, progress.alibiHeatRisk ?? 0)}%` }}
+                  />
+                </div>
+
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Aktivitas penyusupan malam &amp; unggahan foto CampusTube meningkatkan skor Heat kecurigaan satpam. Bangun alibi kuat di siang hari memakai stat{' '}
+                  <span className="text-sky-300 font-semibold">INT ({effStats.intelligence})</span> dan{' '}
+                  <span className="text-rose-300 font-semibold">Charm ({effStats.charm})</span> untuk meredam Heat sebelum misi malam berikutnya.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {(
+                  [
+                    {
+                      id: 'library_study' as DaytimeAlibiMethod,
+                      title: 'Absensi Belajar Perpustakaan',
+                      staminaCost: 12,
+                      coinCost: 0,
+                      dropEst: 18 + Math.round(effStats.intelligence * 0.35),
+                      bonus: '+1 INT · +1 Rep',
+                      desc: 'Mencatat kehadiran resmi di log perpustakaan kampus sehingga petugas tidak mencurigaimu.',
+                      accent: 'border-sky-400/50',
+                    },
+                    {
+                      id: 'cafe_social' as DaytimeAlibiMethod,
+                      title: 'Hangout Terbuka di Kafe Senja',
+                      staminaCost: 10,
+                      coinCost: 15,
+                      dropEst: 22 + Math.round(effStats.charm * 0.4),
+                      bonus: '+1 CHM · +1 Rep',
+                      desc: 'Terlihat bersosialisasi santai bersama teman kampus untuk menghapus jejak kecurigaan malam.',
+                      accent: 'border-amber-400/50',
+                    },
+                    {
+                      id: 'campus_press' as DaytimeAlibiMethod,
+                      title: 'Liputan Resmi Pers Mahasiswa',
+                      staminaCost: 16,
+                      coinCost: 28,
+                      dropEst: 30 + Math.round((effStats.charm + effStats.intelligence) * 0.25),
+                      bonus: '+1 INT · +1 CHM · +1 Rep',
+                      desc: 'Menyusun kartu liputan resmi klub jurnalistik sebagai kedok legal membawa kamera DSLR.',
+                      accent: 'border-emerald-400/50',
+                    },
+                  ] as const
+                ).map((item) => {
+                  const canAfford =
+                    progress.stamina >= item.staminaCost &&
+                    progress.allowanceCoins >= item.coinCost &&
+                    (progress.alibiHeatRisk ?? 0) > 0;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-4 bg-[#0b0f18] border flex flex-col justify-between gap-3 ${item.accent}`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-xs font-bold text-white">{item.title}</h4>
+                        </div>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">{item.desc}</p>
+                        <div className="p-2.5 bg-[#121826] border border-[#1f293d] text-[11px] font-mono tabular-nums space-y-1">
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">Reduksi Heat</span>
+                            <span className="text-emerald-300 font-bold">-{item.dropEst}% Heat</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">Biaya</span>
+                            <span className="text-amber-300">
+                              -{item.staminaCost}⚡ {item.coinCost > 0 ? `· ¢${item.coinCost}` : '· Gratis'}
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">Bonus Stat</span>
+                            <span className="text-sky-300">{item.bonus}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!canAfford}
+                        onClick={() => {
+                          const res = applyDaytimeAlibiAction(progress, item.id);
+                          audioController?.playMenuSelect(res.ok ? 'confirm' : 'back');
+                          if (res.ok) {
+                            audioController?.playEventFanfare();
+                            onUpdateProgress(res.nextProgress);
+                          }
+                          onToast(
+                            res.ok ? 'Alibi Siang Aktif!' : 'Tidak Dapat Jalankan Alibi',
+                            res.message,
+                            res.ok ? 'success' : 'warning'
+                          );
+                        }}
+                        className={`w-full py-2 px-3 text-xs font-bold whitespace-nowrap ${
+                          canAfford
+                            ? 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                            : 'bg-[#151b28] border border-[#263147] text-slate-500 cursor-not-allowed'
+                        }`}
+                      >
+                        {(progress.alibiHeatRisk ?? 0) <= 0 ? 'Heat Sudah 0%' : 'Jalankan Alibi'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'parttime_jobs' && (
+            <div className="space-y-4">
+              <div className="p-4 bg-[#0b0f18] border border-[#243048] flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <Zap className="w-4 h-4 text-amber-400" />
+                    Bursa Kerja Paruh Waktu Mahasiswa (Tambah Koin Sewa Kos)
+                  </div>
+                  <p className="text-[11px] text-slate-300">
+                    Ambil shift Barista atau Kurir Kampus untuk mengumpulkan koin sewa kos (¢{progress.allowanceCoins}/¢{progress.rentState.rentAmount}) sekaligus mendengarkan clue lokasi rahasia dari pelanggan!
+                  </p>
+                </div>
+                <div className="text-right font-mono text-[11px] tabular-nums space-y-0.5">
+                  <div className="text-amber-300">Shift Hari Ini: {progress.partTimeShiftsToday ?? 0}x</div>
+                  <div className="text-slate-400">Total Shift: {progress.partTimeTotalShifts ?? 0}x</div>
+                </div>
+              </div>
+
+              <div className="h-2 bg-[#161d2b] border border-[#243048] overflow-hidden">
+                <div
+                  className="h-full bg-emerald-400 transition-all"
+                  style={{
+                    width: `${Math.min(100, Math.round((progress.allowanceCoins / Math.max(1, progress.rentState.rentAmount)) * 100))}%`,
+                  }}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {[
+                  {
+                    id: 'cafe_barista' as const,
+                    title: 'Shift Barista Kafe Senja',
+                    staminaCost: 18,
+                    statTag: '+2 Charm',
+                    estPay: Math.round(
+                      (46 + effStats.charm * 0.65) * (1 + (progress.stealthSkills?.quickHands ?? 0) * 0.15)
+                    ),
+                    desc: 'Meracik kopi & mendengar gosip mahasiswa kampus di balik meja kasir. Upah naik seiring stat Charm & Tangan Cekatan.',
+                    accent: 'text-amber-300 border-amber-400/50',
+                  },
+                  {
+                    id: 'campus_courier' as const,
+                    title: 'Shift Kurir Paket Kampus',
+                    staminaCost: 20,
+                    statTag: '+2 Dexterity',
+                    estPay: Math.round(
+                      (52 + effStats.dexterity * 0.7) * (1 + (progress.stealthSkills?.quickHands ?? 0) * 0.15)
+                    ),
+                    desc: 'Mengantar paket ke asrama putri, perpustakaan & menara observatorium sambil menghafal jalur ventilasi serta rute pintu.',
+                    accent: 'text-sky-300 border-sky-400/50',
+                  },
+                ].map((job) => (
+                  <div
+                    key={job.id}
+                    className={`p-4 bg-[#0b0f18] border flex flex-col justify-between gap-3 ${job.accent}`}
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-bold text-white">{job.title}</h4>
+                        <span className="text-[11px] font-mono text-amber-300 tabular-nums">
+                          -{job.staminaCost}⚡
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-300 leading-relaxed">{job.desc}</p>
+                      <div className="p-2.5 bg-[#121826] border border-[#1f293d] text-[11px] font-mono tabular-nums space-y-1">
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Estimasi Upah Shift</span>
+                          <span className="text-emerald-300 font-bold">+¢{job.estPay}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Latihan Stat + Clue</span>
+                          <span className="text-sky-300">{job.statTag} · Peluang Clue Baru</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = applyPartTimeShift(progress, job.id);
+                        audioController?.playMenuSelect(res.ok ? 'confirm' : 'back');
+                        if (res.ok) {
+                          audioController?.playEventFanfare();
+                          onUpdateProgress(res.nextProgress);
+                        }
+                        onToast(
+                          res.ok ? 'Shift Paruh Waktu Selesai' : 'Stamina Kurang',
+                          res.message,
+                          res.ok ? 'success' : 'warning'
+                        );
+                      }}
+                      className="w-full py-2.5 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold"
+                    >
+                      Jalankan {job.title} (-{job.staminaCost}⚡)
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div className="p-3.5 bg-[#0b0f18] border border-[#243048] space-y-2">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-200">
+                  <span>Clue Jadwal &amp; Lokasi Rahasia Terkumpul</span>
+                  <span className="font-mono text-emerald-300 tabular-nums">
+                    {(progress.unlockedDiaryClues ?? []).length}/{DIARY_CLUES_CATALOG.length}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {DIARY_CLUES_CATALOG.filter((c) =>
+                    (progress.unlockedDiaryClues ?? []).includes(c.id)
+                  ).map((clue) => (
+                    <div
+                      key={clue.id}
+                      className="p-2.5 bg-[#121826] border border-[#243048] text-[11px] space-y-0.5"
+                    >
+                      <div className="font-bold text-amber-200">{clue.title}</div>
+                      <div className="font-mono text-[10px] text-sky-300">{clue.locationHint}</div>
+                      <div className="text-slate-400">{clue.secretFact}</div>
+                    </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -669,6 +1015,78 @@ export const RecCampusLifeHubModal: React.FC<RecCampusLifeHubModalProps> = ({
                     Angkat Masakan Tepat di Zona Hijau!
                   </button>
                 )}
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'jogging_combat' && (
+            <div className="space-y-4">
+              <div className="p-4 bg-[#0b0f18] border border-[#243048] flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                    <Footprints className="w-4 h-4" />
+                    Lintasan Jogging Kampus &amp; Arena Kombat Turn-Based
+                  </div>
+                  <p className="text-[11px] text-slate-300">
+                    Lari pagi atau malam melatih Dexterity &amp; Stamina. Waspadai hadangan rival fotografer, preman lorong, atau satpam patroli dalam pertarungan giliran!
+                  </p>
+                </div>
+                {onOpenJoggingCombat && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      audioController?.playMenuSelect('confirm');
+                      onClose();
+                      onOpenJoggingCombat();
+                    }}
+                    className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Swords className="w-4 h-4" />
+                    Buka Arena Jogging &amp; Kombat
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {JOGGING_ROUTES.map((route) => (
+                  <div
+                    key={route.id}
+                    className="p-3.5 bg-[#0b0f18] border border-[#243048] space-y-2"
+                  >
+                    <div className="flex items-center justify-between text-[10px] font-mono">
+                      <span className="text-emerald-300">{route.slotHint}</span>
+                      <span className="text-amber-300">-{route.staminaCost}⚡</span>
+                    </div>
+                    <div className="text-xs font-bold text-white">{route.name}</div>
+                    <p className="text-[11px] text-slate-400">{route.description}</p>
+                    <div className="text-[10px] font-mono text-sky-300">
+                      +{route.dexGain} DEX · +¢{route.baseCoinReward}+ · Peluang Duel {route.encounterChancePct}%
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {COMBAT_ENEMY_POOL.map((enemy) => (
+                  <button
+                    key={enemy.id}
+                    type="button"
+                    onClick={() => {
+                      audioController?.playMenuSelect('confirm');
+                      onClose();
+                      onOpenJoggingCombat?.(enemy.id);
+                    }}
+                    className="p-3 bg-[#121826] hover:bg-[#1a2236] border border-[#263147] hover:border-rose-400 text-left space-y-1 transition-colors"
+                  >
+                    <div className="text-xs font-bold" style={{ color: enemy.accentColor }}>
+                      {enemy.name}
+                    </div>
+                    <div className="text-[10px] text-slate-400">{enemy.roleTitle}</div>
+                    <div className="text-[10px] font-mono text-emerald-300">
+                      Tantang Sekarang (+¢{enemy.rewardCoins})
+                    </div>
+                  </button>
+                ))}
               </div>
             </div>
           )}

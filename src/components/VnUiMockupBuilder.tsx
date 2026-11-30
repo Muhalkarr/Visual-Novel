@@ -14,6 +14,7 @@ import {
   UserCheck,
   ListChecks
 } from 'lucide-react';
+import { BUNDLED_VISUAL_ASSETS } from '../data/visualAssets';
 
 export type VnElementId = 'textBox' | 'nameplate' | 'choiceButtons';
 
@@ -668,13 +669,21 @@ ${choiceItemsCode}
             {showStageBackdrop && (
               <>
                 <img
-                  src="/src/assets/images/vn_bg_hallway_night_1795535730495.jpg"
+                  src={BUNDLED_VISUAL_ASSETS.vnBgHallwayNight}
                   alt="Koridor Asrama Malam"
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
                   className="absolute inset-0 w-full h-full object-cover opacity-55 pointer-events-none"
                 />
                 <img
-                  src="/src/assets/images/vn_sprite_manager_1795535731087.jpg"
+                  src={BUNDLED_VISUAL_ASSETS.vnSpriteManager}
                   alt="Sprite Karakter"
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
                   className="absolute bottom-0 left-[12%] h-[82%] w-auto object-contain rounded-t-xl opacity-90 pointer-events-none drop-shadow-2xl"
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-[#06080f]/80 via-transparent to-[#06080f]/40 pointer-events-none" />

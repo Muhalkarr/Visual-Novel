@@ -5,6 +5,7 @@
  */
 
 import { SFXManager, UiSfxVariant } from './SFXManager';
+import { WeatherCondition } from '../types/studioGameSchema';
 
 export type ChiptuneTrackId =
   | 'campus_morning'
@@ -173,6 +174,12 @@ export class RetroAudioController {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private bgmGain: GainNode | null = null;
+  private ambientGain: GainNode | null = null;
+  private ambientFilter: BiquadFilterNode | null = null;
+  private ambientSource: AudioBufferSourceNode | null = null;
+  private ambientWeather: WeatherCondition = 'clear';
+  private ambientActive = true;
+  private ambientIntensityMultiplier = 1;
   private activeChannel: ActiveTrackChannel | null = null;
   private fadingChannels: ActiveTrackChannel[] = [];
 
@@ -233,11 +240,94 @@ export class RetroAudioController {
         masterVolume: this.masterVolume,
         sfxVolume: this.sfxVolume,
       });
+      this.ensureAmbientGraph();
+      this.updateAmbientBusTone(true);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  private ensureAmbientGraph(): void {
+    if (!this.ctx || !this.masterGain || this.ambientSource) return;
+    const sampleRate = this.ctx.sampleRate || 44100;
+    const length = sampleRate * 2;
+    const buffer = this.ctx.createBuffer(1, length, sampleRate);
+    const data = buffer.getChannelData(0);
+    // Pink-weighted pseudo-noise for natural rain / wind character
+    let b0 = 0;
+    let b1 = 0;
+    let b2 = 0;
+    for (let i = 0; i < length; i++) {
+      const white = Math.random() * 2 - 1;
+      b0 = 0.997 * b0 + white * 0.029;
+      b1 = 0.985 * b1 + white * 0.032;
+      b2 = 0.95 * b2 + white * 0.048;
+      data[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + white * 0.14) * 0.75));
+    }
+
+    const source = this.ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 600;
+    filter.Q.value = 0.7;
+
+    const gain = this.ctx.createGain();
+    gain.gain.value = 0.0001;
+
+    source.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    source.start();
+
+    this.ambientSource = source;
+    this.ambientFilter = filter;
+    this.ambientGain = gain;
+  }
+
+  private updateAmbientBusTone(immediate = false): void {
+    if (!this.ctx || !this.ambientGain || !this.ambientFilter) return;
+    const now = this.ctx.currentTime;
+    const tc = immediate ? 0.03 : 0.25;
+    const audibleScale =
+      this.muted || !this.ambientActive
+        ? 0
+        : Math.max(0, this.sfxVolume * this.ambientIntensityMultiplier);
+
+    if (this.ambientWeather === 'rain') {
+      this.ambientFilter.type = 'bandpass';
+      this.ambientFilter.frequency.setTargetAtTime(1180, now, tc);
+      this.ambientFilter.Q.setTargetAtTime(0.65, now, tc);
+      this.ambientGain.gain.setTargetAtTime(Math.max(0.0001, 0.068 * audibleScale), now, tc);
+    } else if (this.ambientWeather === 'fog') {
+      this.ambientFilter.type = 'lowpass';
+      this.ambientFilter.frequency.setTargetAtTime(270, now, tc);
+      this.ambientFilter.Q.setTargetAtTime(1.15, now, tc);
+      this.ambientGain.gain.setTargetAtTime(Math.max(0.0001, 0.044 * audibleScale), now, tc);
+    } else {
+      this.ambientFilter.type = 'lowpass';
+      this.ambientFilter.frequency.setTargetAtTime(480, now, tc);
+      this.ambientFilter.Q.setTargetAtTime(0.5, now, tc);
+      this.ambientGain.gain.setTargetAtTime(Math.max(0.0001, 0.009 * audibleScale), now, tc);
+    }
+  }
+
+  public syncWeatherAmbient(
+    weather: WeatherCondition,
+    active = true,
+    intensityMultiplier = 1
+  ): void {
+    this.ambientWeather = weather;
+    this.ambientActive = active;
+    this.ambientIntensityMultiplier = Math.max(0.2, Math.min(1.8, intensityMultiplier));
+    if (this.ctx) {
+      this.ensureAmbientGraph();
+      this.updateAmbientBusTone(false);
+    }
   }
 
   private applyMasterVolume(): void {
@@ -283,6 +373,7 @@ export class RetroAudioController {
       masterVolume: this.masterVolume,
       sfxVolume: this.sfxVolume,
     });
+    this.updateAmbientBusTone(false);
     this.persistChannelPrefs();
     this.emit();
   }
@@ -291,6 +382,7 @@ export class RetroAudioController {
     this.muted = muted;
     this.applyMasterVolume();
     this.applyBgmVolume();
+    this.updateAmbientBusTone(false);
     this.sfx.setStudioAudioConfig({
       muted: this.muted,
       masterVolume: this.masterVolume,
@@ -314,6 +406,7 @@ export class RetroAudioController {
     }
     this.applyMasterVolume();
     this.applyBgmVolume();
+    this.updateAmbientBusTone(false);
     this.sfx.setStudioAudioConfig(config);
     this.persistChannelPrefs();
     this.emit();
@@ -603,6 +696,41 @@ export class RetroAudioController {
     this.sfx.playEventFanfare();
   }
 
+  public playMemoryFragmentTone(freqs: number[]): void {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain || this.muted || freqs.length === 0) return;
+    const base = ctx.currentTime + 0.02;
+    freqs.forEach((f, idx) => {
+      this.scheduleBusTone(
+        ctx,
+        this.masterGain!,
+        f,
+        idx % 2 === 0 ? 'triangle' : 'sine',
+        base + idx * 0.16,
+        0.26,
+        0.09 * Math.max(0.2, this.sfxVolume)
+      );
+    });
+  }
+
+  public playArchiveAudioLog(seed = 1): void {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain || this.muted) return;
+    const base = ctx.currentTime + 0.02;
+    const pattern = [240 + seed * 35, 320 + seed * 20, 290, 410, 260];
+    pattern.forEach((f, idx) => {
+      this.scheduleBusTone(
+        ctx,
+        this.masterGain!,
+        f,
+        idx === 0 ? 'square' : 'sawtooth',
+        base + idx * 0.13,
+        0.16,
+        0.055 * Math.max(0.2, this.sfxVolume)
+      );
+    });
+  }
+
   private scheduleBusTone(
     ctx: AudioContext,
     bus: GainNode,
@@ -629,6 +757,31 @@ export class RetroAudioController {
 
   public destroy(): void {
     this.stopBgm();
+    if (this.ambientSource) {
+      try {
+        this.ambientSource.stop();
+        this.ambientSource.disconnect();
+      } catch {
+        // ignore stop errors
+      }
+      this.ambientSource = null;
+    }
+    if (this.ambientFilter) {
+      try {
+        this.ambientFilter.disconnect();
+      } catch {
+        // ignore
+      }
+      this.ambientFilter = null;
+    }
+    if (this.ambientGain) {
+      try {
+        this.ambientGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.ambientGain = null;
+    }
     this.sfx.destroy();
     if (this.ctx) {
       void this.ctx.close().catch(() => {});

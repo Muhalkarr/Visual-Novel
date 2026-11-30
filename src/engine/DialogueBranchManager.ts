@@ -1,7 +1,9 @@
 import {
+  AFFINITY_TIER_LABELS,
   ROMANCE_CAMPUS_SCHEMA,
   ROMANCE_CHARACTERS,
   RomanceCharacterId,
+  computeAffinityTier,
   saveRomanceProgressDao,
 } from '../types/studioGameSchema';
 import {
@@ -1158,12 +1160,42 @@ export class DialogueBranchManager extends VisualNovelRelationshipEngine {
     return null;
   }
 
+  private ensureActiveNodeHasChoices(
+    charId: RomanceCharacterId,
+    slotKey: TimeSlotKey,
+    roomId?: string
+  ): void {
+    if (!this.activeNodeId || !this.dialogueGraph[this.activeNodeId]) return;
+    const activeNode = this.dialogueGraph[this.activeNodeId];
+    if (activeNode.choices && activeNode.choices.length > 0) return;
+
+    const standard = this.buildStandardRouteGraph(charId, slotKey, roomId);
+    if (!standard) return;
+
+    // Merge follow-up nodes so standard choices resolve cleanly
+    for (const [nId, nDef] of Object.entries(standard.nodes)) {
+      if (!this.dialogueGraph[nId]) {
+        this.dialogueGraph[nId] = nDef;
+      }
+    }
+    activeNode.choices = standard.choices;
+  }
+
   public override startCharacterRoute(
     charId: RomanceCharacterId,
     slotKey: TimeSlotKey,
     roomId?: string
   ): void {
     this.activeChoiceEdges = {};
+
+    const angryInfo = this.progress.angryCharacters?.[charId];
+    const jealousyPct = this.progress.jealousyMap?.[charId] ?? 0;
+
+    // 0. If character is angry or heavily jealous, prioritize hurt/reconciliation route immediately
+    if (angryInfo || jealousyPct >= 45) {
+      super.startCharacterRoute(charId, slotKey, roomId);
+      return;
+    }
 
     // 1. Check automatic conditional story branch first based on saved thresholds & flags
     const condRule = this.findMatchingConditionalRule(charId);
@@ -1172,6 +1204,7 @@ export class DialogueBranchManager extends VisualNovelRelationshipEngine {
       const built = condRule.buildScene(this.progress.playerName || 'Nita', aff);
       this.dialogueGraph = built.graph;
       this.activeNodeId = built.rootId;
+      this.ensureActiveNodeHasChoices(charId, slotKey, roomId);
       this.emit();
       return;
     }
@@ -1183,16 +1216,111 @@ export class DialogueBranchManager extends VisualNovelRelationshipEngine {
       const { matchedBranch } = this.resolveDynamicBranch(parsed, charId);
       if (matchedBranch) {
         this.startDialogueFromJsonTree(jsonTree, charId);
+        this.ensureActiveNodeHasChoices(charId, slotKey, roomId);
+        this.emit();
         return;
       }
     }
 
-    // 3. Fallback to standard route enriched with conditional follow-up flags
+    // 3. Fallback to standard route enriched with conditional follow-up flags, affinity callbacks & secret routes
     super.startCharacterRoute(charId, slotKey, roomId);
 
-    // Inject conditional branch flag metadata into the generated root node choices
     if (this.activeNodeId && this.dialogueGraph[this.activeNodeId]) {
       const root = this.dialogueGraph[this.activeNodeId];
+      const chm = this.progress.studentStats?.charm ?? 20;
+      const intl = this.progress.studentStats?.intelligence ?? 18;
+      const hasUnuploadedPhotos = (this.progress.capturedMediaQueue ?? []).some((m) => !m.uploaded);
+      const affScore = this.progress.affectionMap[charId] ?? 30;
+      const tierKey = computeAffinityTier(affScore);
+      const tierLabel = AFFINITY_TIER_LABELS[tierKey].label;
+      const relEntry = this.progress.relationshipAffinity?.[charId];
+
+      // Dynamic Relationship Affinity memory callback on opener text
+      if (relEntry && relEntry.giftCount > 0 && !this.progress.angryCharacters?.[charId]) {
+        const latestNote = relEntry.memoryNotes[0] ?? '';
+        root.text = `${root.text} [${tierLabel} · Kenangan: ${latestNote}]`;
+      }
+
+      const dynamicInjectedChoices: VnBranchChoice[] = [];
+
+      // Secret Affinity Route at Sahabat (55+) and Kepercayaan Penuh (80+)
+      if (affScore >= 80) {
+        const secretNodeId = `secret_trust_${charId}`;
+        this.dialogueGraph[secretNodeId] = {
+          id: secretNodeId,
+          speakerId: charId,
+          speakerName: ROMANCE_CHARACTERS.find((c) => c.id === charId)?.name ?? charId,
+          roomId: root.roomId,
+          sprites: [{ characterId: charId, expression: 'happy', position: 'center' }],
+          text: `{playerName}, karena aku punya Kepercayaan Penuh padamu (${affScore}%), aku mau membocorkan jadwal kunci ruang pengawas malam dan rahasia kampus kepadamu.`,
+          textColor: 'cyan',
+        };
+        dynamicInjectedChoices.push({
+          id: `secret_route_trust_${charId}`,
+          label: `[RUTE RAHASIA · KEPERCAYAAN PENUH] Rahasia Kampus (+10%)`,
+          highlighted: true,
+          affectionDelta: 10,
+          targetCharId: charId,
+          unlockSecretRouteId: `trust_${charId}`,
+          setFlag: { key: `secret_trust_${charId}`, value: true },
+          nextNodeId: secretNodeId,
+        });
+      } else if (affScore >= 55) {
+        const secretNodeId = `secret_ally_${charId}`;
+        this.dialogueGraph[secretNodeId] = {
+          id: secretNodeId,
+          speakerId: charId,
+          speakerName: ROMANCE_CHARACTERS.find((c) => c.id === charId)?.name ?? charId,
+          roomId: root.roomId,
+          sprites: [{ characterId: charId, expression: 'surprised', position: 'right' }],
+          text: `Sebenarnya {playerName}, sejak kita menjadi ${tierLabel} (${affScore}%), aku memperhatikan ada bayangan mencurigakan di lorong asrama tiap malam.`,
+          textColor: 'cyan',
+        };
+        dynamicInjectedChoices.push({
+          id: `secret_route_ally_${charId}`,
+          label: `[RUTE RAHASIA · SAHABAT] Bisikan Petunjuk (+8%)`,
+          highlighted: true,
+          affectionDelta: 8,
+          targetCharId: charId,
+          unlockSecretRouteId: `ally_${charId}`,
+          setFlag: { key: `secret_ally_${charId}`, value: true },
+          nextNodeId: secretNodeId,
+        });
+      }
+
+      if (chm >= 25) {
+        dynamicInjectedChoices.push({
+          id: 'stat_charm_flirt',
+          label: `[CHARM Lv.2+] Rayuan Karismatik (+14%)`,
+          highlighted: true,
+          affectionDelta: 14,
+          targetCharId: charId,
+          nextNodeId: `route_${charId}_talk`,
+        });
+      }
+
+      if (intl >= 22) {
+        dynamicInjectedChoices.push({
+          id: 'stat_int_puzzle',
+          label: `[INTELLECT Lv.2+] Analisis Logika Kampus (+12%)`,
+          highlighted: true,
+          affectionDelta: 12,
+          targetCharId: charId,
+          nextNodeId: `route_${charId}_talk`,
+        });
+      }
+
+      if (hasUnuploadedPhotos) {
+        dynamicInjectedChoices.push({
+          id: 'blackmail_extort_choice',
+          label: `[BLACKMAIL] Peras Bukti Foto (+¢65 · -15% Afeksi)`,
+          highlighted: true,
+          targetCharId: charId,
+          actionType: 'apology_gift',
+          nextNodeId: `route_${charId}_talk`,
+        });
+      }
+
       if (charId === 'kaede_lit' && root.choices) {
         root.choices = [
           {
@@ -1204,7 +1332,8 @@ export class DialogueBranchManager extends VisualNovelRelationshipEngine {
             setFlag: { key: 'kaede_honest_karamazov', value: true },
             nextNodeId: `route_${charId}_talk`,
           },
-          ...root.choices.slice(0, 4),
+          ...dynamicInjectedChoices,
+          ...root.choices,
         ];
       } else if (charId === 'yuna_pixel' && root.choices) {
         root.choices = [
@@ -1217,8 +1346,11 @@ export class DialogueBranchManager extends VisualNovelRelationshipEngine {
             setFlag: { key: 'yuna_package_accepted', value: true },
             nextNodeId: `route_${charId}_talk`,
           },
-          ...root.choices.slice(0, 4),
+          ...dynamicInjectedChoices,
+          ...root.choices,
         ];
+      } else if (root.choices) {
+        root.choices = [...dynamicInjectedChoices, ...root.choices];
       }
       this.emit();
     }

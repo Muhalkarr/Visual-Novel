@@ -2,25 +2,31 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   Award,
   Calendar,
   Camera,
   CheckCircle2,
   Clock,
+  Cloud,
   CloudFog,
+  CloudRain,
   Coffee,
   Coins,
   Cpu,
+  Crosshair,
   DoorOpen,
   Download,
   Eye,
   Footprints,
+  Ghost,
   Gift,
   Heart,
   Home,
   Image as ImageIcon,
   KeyRound,
   Lock,
+  Map,
   MapPin,
   Pause,
   Play,
@@ -30,15 +36,20 @@ import {
   Save,
   ShieldAlert,
   Sliders,
+  Smartphone,
   Sparkles,
+  Sun,
+  Swords,
   Terminal,
   Trophy,
   Upload,
+  UserCheck,
   Volume2,
   VolumeX,
   Wrench,
   X,
   Zap,
+  ZapOff,
 } from 'lucide-react';
 import { DialogueModal, DialogueNode } from './DialogueModal';
 import { computeDayNightLighting, formatMinutesToHHMM } from './DayNightTimeSlider';
@@ -74,16 +85,56 @@ import { MiniGameOverlay } from './MiniGameOverlay';
 import { WeekendCalendarModal } from './PixelExpansionModals';
 import { PixelVnStage } from './PixelVnStage';
 import { RelationshipDashboard } from './RelationshipDashboard';
+import { RelationshipJournalModal } from './RelationshipJournalModal';
+import { MidnightArchivesModal } from './MidnightArchivesModal';
+import { AliasIdentityModal, AliasIdentityId } from './AliasIdentityModal';
+import { GlitchedHeartOverlay } from './GlitchedHeartOverlay';
 import { RelationshipHistoryLog } from './RelationshipHistoryLog';
 import { RecCampusLifeHubModal } from './RecCampusLifeHubModal';
 import { RecNightCameraHubModal } from './RecNightCameraHubModal';
+import { JoggingTurnCombatModal } from './JoggingTurnCombatModal';
 import { WebChiptuneEngine } from './WebChiptuneEngine';
-import { applyExtendRentGrace, applyPayRent } from '../engine/RecLifeCycleManager';
-import { CapturedReplaySession } from '../types/replaySession';
+import { CloudSaveModal } from './CloudSaveModal';
+import { InGamePhoneModal, PhoneTabId } from './InGamePhoneModal';
+import { PrologueDirector, PrologueBackgroundType } from './PrologueDirector';
+import { CaseMapOverlay } from './CaseMapOverlay';
+import { ObjectiveBanner } from './ObjectiveBanner';
+import { StealthQteOverlay } from './StealthQteOverlay';
+import { CompactUIContainer, VnAutoSaveStatus } from './CompactUIContainer';
+import { EventNotifier } from './EventNotifier';
+import {
+  ActiveEmergentEvent,
+  resolveEmergentCampusEvent,
+  spawnEmergentCampusEvent,
+} from '../engine/EmergentEventsEngine';
+import { WEATHER_SYSTEM_CONFIGS } from '../engine/WeatherSystem';
+import {
+  StealthRadialGadgetAction,
+  StealthRadialWheel,
+} from './StealthRadialWheel';
+import {
+  CloudSaveManager,
+  loadOfflineSaveQueue,
+  stampLocalUpdatedAtMs,
+} from '../engine/CloudSaveManager';
+import { NPC_PERSONA_LIST, NpcPersonaType } from '../engine/NpcPersonaManager';
+import {
+  StatLevelUpEvent,
+  applyExtendRentGrace,
+  applyPayRent,
+  applyUseDailySupply,
+  detectStatLevelUps,
+  getActiveStoryObjective,
+  isPlayerFeatureUnlocked,
+} from '../engine/RecLifeCycleManager';
+import { CapturedReplaySession, ReplayChoiceEntry } from '../types/replaySession';
 import {
   AgentProgressionDao,
   CHAPTER_2_WORLD_SCHEMA,
+  DailySupplyId,
   LiveGameSaveSlot,
+  NIGHT_INFILTRATION_TARGETS,
+  NIGHT_INFILTRATION_WORLD_SCHEMA,
   ROMANCE_CAMPUS_SCHEMA,
   ROMANCE_CHARACTERS,
   ROMANCE_GIFTS,
@@ -93,6 +144,7 @@ import {
   SaveDaoSchema,
   SpeedrunRecord,
   StudioModulePrefs,
+  WeatherCondition,
   WorldQuestSchema,
   getDailyChallengeForToday,
   loadAgentProgressionDao,
@@ -101,6 +153,7 @@ import {
   resetStudioModulePrefs,
   saveAgentProgressionDao,
   saveLiveSaveSlot,
+  saveRomanceProgressDao,
   saveStudioModulePrefs,
 } from '../types/studioGameSchema';
 
@@ -131,10 +184,17 @@ interface AchievementDef {
 export interface FullStealthGameProps {
   worldSchema: WorldQuestSchema;
   saveSchema: SaveDaoSchema;
+  studioModeEnabled?: boolean;
+  studioUnlockAll?: boolean;
   onOpenStudioWorld?: () => void;
   onOpenStudioSave?: () => void;
   onOpenCodeGenerator?: (componentId: string) => void;
   onSaveReplaySession?: (session: CapturedReplaySession) => void;
+  onLogReplayChoice?: (entry: ReplayChoiceEntry) => void;
+  onSyncWorldAffinity?: (
+    affectionMap: Record<string, number>,
+    opts?: { forceSave?: boolean }
+  ) => void;
   onOpenReplayDebugger?: () => void;
 }
 
@@ -179,10 +239,14 @@ const ACHIEVEMENTS: AchievementDef[] = [
 export const FullStealthGame: React.FC<FullStealthGameProps> = ({
   worldSchema,
   saveSchema,
+  studioModeEnabled = false,
+  studioUnlockAll = false,
   onOpenStudioWorld,
   onOpenStudioSave,
   onOpenCodeGenerator,
   onSaveReplaySession,
+  onLogReplayChoice,
+  onSyncWorldAffinity,
   onOpenReplayDebugger,
 }) => {
   const dailyChallenge = useMemo(() => getDailyChallengeForToday(), []);
@@ -244,8 +308,38 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
   const [showChiptuneMixer, setShowChiptuneMixer] = useState<boolean>(false);
   const [showCampusLifeHub, setShowCampusLifeHub] = useState<boolean>(false);
   const [showNightCameraHub, setShowNightCameraHub] = useState<boolean>(false);
+  const [showJoggingCombat, setShowJoggingCombat] = useState<boolean>(false);
+  const [joggingInitialEnemyId, setJoggingInitialEnemyId] = useState<string | null>(null);
   const [showRentDueModal, setShowRentDueModal] = useState<boolean>(false);
+  const [showCloudSaveModal, setShowCloudSaveModal] = useState<boolean>(false);
+  const [riskFxType, setRiskFxType] = useState<'glitched_heart' | 'tense_shutter' | null>(null);
+  const [showPhoneModal, setShowPhoneModal] = useState<boolean>(false);
+  const [showCaseMapModal, setShowCaseMapModal] = useState<boolean>(false);
+  const [showPrologueDirector, setShowPrologueDirector] = useState<boolean>(false);
+  const [phoneInitialTab, setPhoneInitialTab] = useState<PhoneTabId>('mystery');
+  const [showRadialWheel, setShowRadialWheel] = useState<boolean>(false);
+  const [offlineQueueCount, setOfflineQueueCount] = useState<number>(
+    () => loadOfflineSaveQueue().length
+  );
   const [endingChar, setEndingChar] = useState<RomanceCharacterDef | null>(null);
+  const [levelUpBanner, setLevelUpBanner] = useState<StatLevelUpEvent | null>(null);
+  const [showJournalModal, setShowJournalModal] = useState<boolean>(false);
+  const [showArchivesModal, setShowArchivesModal] = useState<boolean>(false);
+  const [showAliasModal, setShowAliasModal] = useState<boolean>(false);
+  const [activeAliasId, setActiveAliasId] = useState<AliasIdentityId>('casual_student');
+  const [bgmPlaying, setBgmPlaying] = useState<boolean>(false);
+  const [activeEmergentEvent, setActiveEmergentEvent] = useState<ActiveEmergentEvent | null>(null);
+  const [stealthQteState, setStealthQteState] = useState<{
+    active: boolean;
+    contextLabel: string;
+    onWin: () => void;
+    onLose: () => void;
+  } | null>(null);
+  const [vnAutoSaveState, setVnAutoSaveState] = useState<VnAutoSaveStatus>({
+    status: 'idle',
+    lastSavedLabel: null,
+  });
+  const autoSaveBadgeTimerRef = useRef<number | null>(null);
 
   // Analog Joystick UI
   const [joyKnob, setJoyKnob] = useState<{ x: number; y: number; active: boolean }>({
@@ -261,6 +355,13 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
   const portraitManagerRef = useRef<VisualNovelPortraitManager | null>(null);
   const audioControllerRef = useRef<RetroAudioController | null>(null);
   const snapshotRef = useRef<EngineSnapshot | null>(null);
+  const isSyncingFromEngineRef = useRef<boolean>(false);
+  const lastEngineRomanceSigRef = useRef<string>('');
+  const prevStatsRef = useRef(relEngineRef.current?.getProgress().studentStats ?? {
+    intelligence: 14,
+    dexterity: 14,
+    charm: 15,
+  });
 
   const pushToast = useCallback(
     (title: string, detail: string, tone: ToastNotification['tone'] = 'info') => {
@@ -274,16 +375,39 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
     []
   );
 
+  const openPhoneAtTab = useCallback((tab: PhoneTabId) => {
+    setPhoneInitialTab(tab);
+    setShowPhoneModal(true);
+  }, []);
+
+  const handleClearRiskFx = useCallback(() => {
+    setRiskFxType(null);
+  }, []);
+
+  const lastLoggedChoiceSigRef = useRef<string>('');
+  const lastAffinitySigRef = useRef<string>('');
+  const onLogReplayChoiceRef = useRef(onLogReplayChoice);
+  const onSyncWorldAffinityRef = useRef(onSyncWorldAffinity);
+
+  useEffect(() => {
+    onLogReplayChoiceRef.current = onLogReplayChoice;
+  }, [onLogReplayChoice]);
+
+  useEffect(() => {
+    onSyncWorldAffinityRef.current = onSyncWorldAffinity;
+  }, [onSyncWorldAffinity]);
+
+  const unlockedAchRef = useRef<string[]>([]);
+
   const unlockAchievement = useCallback(
     (achId: string) => {
-      setUnlockedAchievements((prev) => {
-        if (prev.includes(achId)) return prev;
-        const def = ACHIEVEMENTS.find((a) => a.id === achId);
-        if (def) {
-          pushToast('Pencapaian Terbuka!', def.titleId, 'success');
-        }
-        return [...prev, achId];
-      });
+      if (unlockedAchRef.current.includes(achId)) return;
+      unlockedAchRef.current = [...unlockedAchRef.current, achId];
+      setUnlockedAchievements(unlockedAchRef.current);
+      const def = ACHIEVEMENTS.find((a) => a.id === achId);
+      if (def) {
+        pushToast('Pencapaian Terbuka!', def.titleId, 'success');
+      }
     },
     [pushToast]
   );
@@ -308,6 +432,7 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
         onAchievement: () => {},
         onScrapEarned: () => {},
         onMissionVictory: () => {},
+        onEmergencyConsequence: () => {},
       },
     });
   }
@@ -341,13 +466,42 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
 
     // Assign live callbacks directly on engine instance
     (engine as unknown as { callbacks: GameEngine['callbacks'] }).callbacks = {
-      onSnapshot: (snap) => setSnapshot(snap),
+      onSnapshot: (snap) => {
+        setSnapshot(snap);
+        const rp = snap.romanceProgress;
+        const sig = JSON.stringify({
+          aff: rp.affectionMap,
+          ang: rp.angryCharacters,
+          jeal: rp.jealousyMap,
+          vnt: rp.discoveredVantageIds,
+          cams: rp.hiddenCameras,
+          clues: rp.unlockedDiaryClues,
+          qLen: rp.capturedMediaQueue.length,
+          coins: rp.allowanceCoins,
+          stam: rp.stamina,
+          bat: rp.cameraGear.currentBattery,
+          day: rp.dayCount,
+          sp: rp.stealthPoints,
+          ws: rp.workshopUpgrades,
+          pro: rp.prologueCompleted,
+        });
+        if (!isSyncingFromEngineRef.current && sig !== lastEngineRomanceSigRef.current) {
+          lastEngineRomanceSigRef.current = sig;
+          isSyncingFromEngineRef.current = true;
+          try {
+            relEngineRef.current?.syncExternalProgress(rp);
+          } finally {
+            isSyncingFromEngineRef.current = false;
+          }
+        }
+      },
       onToast: (title, detail, tone) => pushToast(title, detail, tone),
       onFlash: () => {
         setFlashActive(true);
         setTimeout(() => setFlashActive(false), 120);
       },
       onPhotoCaptured: (dataUrl, roomName, validEvidence) => {
+        stampLocalUpdatedAtMs();
         setPhotoGallery((prev) =>
           [
             {
@@ -466,12 +620,15 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
       onTriggerHackMiniGame: () => setHackMiniGameOpen(true),
       onTriggerLockpickMiniGame: (door) => setLockpickDoor(door),
       onQuestCompleted: (questId) => {
+        const modeNow = engine.getSnapshot().missionMode;
         const activeSchema =
-          engine.getSnapshot().missionMode === 'romance_vn'
+          modeNow === 'romance_vn'
             ? ROMANCE_CAMPUS_SCHEMA
-            : engine.getSnapshot().missionMode === 'chapter_2'
-              ? CHAPTER_2_WORLD_SCHEMA
-              : worldSchema;
+            : modeNow === 'night_infiltration'
+              ? NIGHT_INFILTRATION_WORLD_SCHEMA
+              : modeNow === 'chapter_2'
+                ? CHAPTER_2_WORLD_SCHEMA
+                : worldSchema;
         const q = activeSchema.quests.find((item) => item.id === questId);
         if (q) {
           pushToast(
@@ -494,13 +651,18 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
           elapsedSec <= 65 && ghostClear ? 'S' : elapsedSec <= 120 ? 'A' : 'B';
         const record: SpeedrunRecord = {
           id: `run_${Date.now()}`,
-          chapterId: missionMode === 'romance_vn' ? 'chapter_1' : missionMode,
+          chapterId:
+            missionMode === 'romance_vn' || missionMode === 'night_infiltration'
+              ? 'chapter_1'
+              : missionMode,
           chapterLabel:
-            missionMode === 'chapter_2'
-              ? 'Chapter 2 (Boss Drone)'
-              : missionMode === 'daily_challenge'
-                ? `Harian (${dailyChallenge.titleId})`
-                : 'Chapter 1',
+            missionMode === 'night_infiltration'
+              ? 'Infiltrasi Kamar Malam'
+              : missionMode === 'chapter_2'
+                ? 'Chapter 2 (Boss Drone)'
+                : missionMode === 'daily_challenge'
+                  ? `Harian (${dailyChallenge.titleId})`
+                  : 'Chapter 1',
           timeSec: elapsedSec,
           score: missionScore,
           ghostClear,
@@ -533,6 +695,21 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
         );
       },
       onReplaySaved: onSaveReplaySession,
+      onEmergencyConsequence: (penalty, detail) => {
+        const nextProg = engine.getSnapshot().romanceProgress;
+        relEngineRef.current?.syncExternalProgress(nextProg);
+        setShowRadialWheel(false);
+        setPixelVnMode(true);
+        relEngineRef.current?.startConsequenceScene(penalty, detail);
+      },
+      onWeatherChanged: (weather) => {
+        const cfg = WEATHER_SYSTEM_CONFIGS[weather] ?? WEATHER_SYSTEM_CONFIGS.clear;
+        audioControllerRef.current?.syncWeatherAmbient(weather, true, cfg.ambientIntensity);
+      },
+      onTriggerStealthQte: (contextLabel, onWin, onLose) => {
+        setStealthQteState({ active: true, contextLabel, onWin, onLose });
+      },
+      onRiskFxTriggered: (fx) => setRiskFxType(fx),
     };
   }, [
     dailyChallenge,
@@ -552,7 +729,14 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
     relEngine.setCallbacks({
       onSnapshot: (relSnap) => {
         setRelSnapshot(relSnap);
-        engine.updateRomanceProgress(relSnap.progress);
+        if (!isSyncingFromEngineRef.current) {
+          isSyncingFromEngineRef.current = true;
+          try {
+            engine.updateRomanceProgress(relSnap.progress);
+          } finally {
+            isSyncingFromEngineRef.current = false;
+          }
+        }
       },
       onAffectionEventTriggered: (evt) => {
         audioControllerRef.current?.triggerEventThemeCrossfade();
@@ -567,10 +751,50 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
       onOpenGiftShop: () => setShowGiftShop(true),
       onRestNextDay: () => {
         engine.restAtCafeOrNextDay();
-        relEngine.syncExternalProgress(engine.getSnapshot().romanceProgress);
+        const nextProg = engine.getSnapshot().romanceProgress;
+        relEngine.syncExternalProgress(nextProg);
+        if (nextProg.consequenceState?.activePenalty === 'rent_overdue') {
+          setPixelVnMode(true);
+          relEngine.startConsequenceScene('rent_overdue');
+        } else if (nextProg.rentState?.overdue) {
+          setShowRentDueModal(true);
+        }
       },
       onTriggerEnding: (charDef) => engine.triggerEndingForChar(charDef.id),
       onToast: (title, detail, tone) => pushToast(title, detail, tone),
+      onRiskFxTriggered: (fx) => setRiskFxType(fx),
+      onChoiceLogged: (evt) => {
+        const curSnap = snapshotRef.current;
+        const curProg = relEngineRef.current?.getProgress();
+        const roomName =
+          ROMANCE_CAMPUS_SCHEMA.rooms.find((r) => r.id === evt.roomId)?.name ??
+          worldSchema.rooms.find((r) => r.id === evt.roomId)?.name ??
+          evt.roomId;
+        const gameTimeMinutes = studioPrefs.timeMinutes;
+        const dayCount = curProg?.dayCount ?? 1;
+        const now = Date.now();
+        const sig = `${evt.nodeId}:${evt.choiceId}:${Math.floor(now / 150)}`;
+        if (sig === lastLoggedChoiceSigRef.current) return;
+        lastLoggedChoiceSigRef.current = sig;
+
+        onLogReplayChoiceRef.current?.({
+          id: `choice_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          timestampMs: Math.round((curSnap?.elapsedSec ?? 0) * 1000),
+          recordedAt: new Date().toLocaleTimeString('id-ID', { hour12: false }),
+          dayCount,
+          gameTimeMinutes,
+          roomId: evt.roomId,
+          roomName,
+          charId: evt.charId,
+          speakerName: evt.speakerName,
+          nodeId: evt.nodeId,
+          choiceId: evt.choiceId,
+          choiceLabel: evt.choiceLabel,
+          riskLevel: evt.riskLevel,
+          affectionDelta: evt.affectionDelta,
+          suspicionDelta: evt.suspicionDelta,
+        });
+      },
     });
 
     // Boot directly into Pixel VN mode
@@ -579,16 +803,73 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
       studioSchema: worldSchema,
       withCutscene: false,
     });
-    if (!relEngine.getProgress().nameConfirmed) {
+    const initProg = relEngine.getProgress();
+    if (!initProg.nameConfirmed) {
       relEngine.openNamingIntro();
+    } else if (!initProg.prologueCompleted && !studioPrefs.skipIntroCutscene) {
+      setShowPrologueDirector(true);
     }
 
+    const unsubAudio = audioControllerRef.current?.subscribe((aSnap) => {
+      setBgmPlaying(aSnap.bgmPlaying);
+    });
+
     return () => {
+      unsubAudio?.();
       engine.destroy();
       audioControllerRef.current?.destroy();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const affMap = relSnapshot.progress.affectionMap;
+    if (!affMap) return;
+    const sig = JSON.stringify(affMap);
+    if (sig === lastAffinitySigRef.current) return;
+    lastAffinitySigRef.current = sig;
+    onSyncWorldAffinityRef.current?.(affMap);
+  }, [relSnapshot.progress.affectionMap]);
+
+  // Periodic 15-second auto-save of VN characterAffinity & romance progress during VN gameplay
+  useEffect(() => {
+    if (!pixelVnMode) return;
+    const interval = window.setInterval(() => {
+      const curProg = relEngineRef.current?.getProgress();
+      if (!curProg) return;
+      saveRomanceProgressDao(curProg);
+      onSyncWorldAffinityRef.current?.(curProg.affectionMap, { forceSave: true });
+      const savedAt = new Date().toLocaleTimeString('id-ID', { hour12: false });
+      setVnAutoSaveState((prev) => ({
+        status: 'saving',
+        lastSavedLabel: prev.lastSavedLabel,
+      }));
+      if (autoSaveBadgeTimerRef.current !== null) {
+        window.clearTimeout(autoSaveBadgeTimerRef.current);
+      }
+      autoSaveBadgeTimerRef.current = window.setTimeout(() => {
+        setVnAutoSaveState({
+          status: 'saved',
+          lastSavedLabel: savedAt,
+        });
+        if (autoSaveBadgeTimerRef.current !== null) {
+          window.clearTimeout(autoSaveBadgeTimerRef.current);
+        }
+        autoSaveBadgeTimerRef.current = window.setTimeout(() => {
+          setVnAutoSaveState((prev) => (prev.status === 'saved' ? { ...prev, status: 'idle' } : prev));
+          autoSaveBadgeTimerRef.current = null;
+        }, 2500);
+      }, 450);
+    }, 15000);
+
+    return () => {
+      window.clearInterval(interval);
+      if (autoSaveBadgeTimerRef.current !== null) {
+        window.clearTimeout(autoSaveBadgeTimerRef.current);
+        autoSaveBadgeTimerRef.current = null;
+      }
+    };
+  }, [pixelVnMode]);
 
   // Re-attach canvas cleanly whenever 2D canvas mounts/toggles
   useEffect(() => {
@@ -607,6 +888,33 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
   useEffect(() => {
     engineRef.current?.updateProgression(progression);
   }, [progression]);
+
+  useEffect(() => {
+    relEngineRef.current?.toggleStudioUnlockAll(Boolean(studioUnlockAll));
+  }, [studioUnlockAll]);
+
+  useEffect(() => {
+    const onExternalPrefsUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<StudioModulePrefs>).detail;
+      if (!detail) return;
+      setStudioPrefs(detail);
+      engineRef.current?.updateModuleSettings(detail);
+      audioControllerRef.current?.setStudioAudioConfig({
+        muted: detail.muted,
+        masterVolume: detail.masterVolume,
+        sfxVolume: detail.sfxVolume,
+      });
+    };
+    window.addEventListener('studio_prefs_updated', onExternalPrefsUpdate);
+    return () => window.removeEventListener('studio_prefs_updated', onExternalPrefsUpdate);
+  }, []);
+
+  // Subscribe to offline CloudSave queue updates
+  useEffect(() => {
+    return CloudSaveManager.subscribeQueueChange(() => {
+      setOfflineQueueCount(loadOfflineSaveQueue().length);
+    });
+  }, []);
 
   // Live Telemetry Ticker (4Hz for Debug Inspector without hurting 60fps Canvas loop)
   useEffect(() => {
@@ -643,14 +951,31 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
         showChiptuneMixer ||
         showCampusLifeHub ||
         showNightCameraHub ||
+        showJoggingCombat ||
         showRentDueModal ||
+        showCloudSaveModal ||
+        showPhoneModal ||
         showRelationshipDashboard ||
         showHistoryLog ||
         showWeekendCalendar ||
+        showCaseMapModal ||
+        showPrologueDirector ||
+        showJournalModal ||
+        showArchivesModal ||
+        showAliasModal ||
+        Boolean(stealthQteState?.active) ||
         Boolean(dateMiniGameCharId) ||
         Boolean(activeMiniGame) ||
         Boolean(endingChar);
       if (modalOpen) return;
+
+      if (e.key === 'Tab') {
+        if (!pixelVnMode && engine.getPhase() === 'PLAYING') {
+          e.preventDefault();
+          setShowRadialWheel((prev) => !prev);
+        }
+        return;
+      }
 
       if (e.key === ' ' || e.code === 'Space') {
         if (engine.getPhase() === 'PLAYING') {
@@ -665,11 +990,54 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
         engine.triggerSmoke();
       } else if (k === 'e') {
         engine.triggerContextAction();
-      } else if (k === 'c' || e.key === 'Shift') {
+      } else if (k === 'v') {
+        const vfUnlock = isPlayerFeatureUnlocked(
+          engine.getSnapshot().romanceProgress,
+          'viewfinder_training'
+        );
+        if (!vfUnlock.unlocked) {
+          pushToast('Viewfinder Terkunci', vfUnlock.reason, 'warning');
+        } else {
+          engine.toggleViewfinder();
+        }
+      } else if (k === 'r') {
+        const ghostUnlock = isPlayerFeatureUnlocked(
+          engine.getSnapshot().romanceProgress,
+          'ghost_replay'
+        );
+        if (!ghostUnlock.unlocked) {
+          pushToast('Ghost Replay Terkunci', ghostUnlock.reason, 'warning');
+        } else {
+          engine.toggleGhostReplay();
+        }
+      } else if ((e.key === '[' || e.key === '-') && engine.getSnapshot().viewfinderActive) {
+        engine.nudgeLensFocus(-5);
+      } else if ((e.key === ']' || e.key === '=') && engine.getSnapshot().viewfinderActive) {
+        engine.nudgeLensFocus(5);
+      } else if (k === 'c') {
+        if (engine.getSnapshot().missionMode === 'night_infiltration') {
+          const spyUnlock = isPlayerFeatureUnlocked(
+            engine.getSnapshot().romanceProgress,
+            'spy_cam'
+          );
+          if (!spyUnlock.unlocked) {
+            pushToast('Spy Cam Terkunci', spyUnlock.reason, 'warning');
+          } else {
+            engine.deployHiddenCameraHere();
+          }
+        } else {
+          engine.toggleSneak();
+        }
+      } else if (e.key === 'Shift') {
         engine.toggleSneak();
       } else if (k === 'p' || e.key === 'Escape') {
-        if (engine.getPhase() === 'PLAYING') engine.setPhase('PAUSED');
-        else if (engine.getPhase() === 'PAUSED') engine.setPhase('PLAYING');
+        if (showRadialWheel) {
+          setShowRadialWheel(false);
+        } else if (engine.getPhase() === 'PLAYING') {
+          engine.setPhase('PAUSED');
+        } else if (engine.getPhase() === 'PAUSED') {
+          engine.setPhase('PLAYING');
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -688,13 +1056,19 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
     endingChar,
     hackMiniGameOpen,
     lockpickDoor,
+    pixelVnMode,
+    pushToast,
     showCampusLifeHub,
     showCgMemoryGallery,
     showChiptuneMixer,
+    showCloudSaveModal,
     showGalleryModal,
     showGiftShop,
     showHistoryLog,
+    showJoggingCombat,
     showNightCameraHub,
+    showPhoneModal,
+    showRadialWheel,
     showRelationshipDashboard,
     showRentDueModal,
     showSafeHouse,
@@ -734,12 +1108,13 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
     });
   };
 
-  const handleStartMission = (mode: MissionMode) => {
+  const handleStartMission = (mode: MissionMode, targetRoomId?: string) => {
     engineRef.current?.startMission({
       mode,
       studioSchema: worldSchema,
       daily: mode === 'daily_challenge' ? dailyChallenge : null,
-      withCutscene: true,
+      withCutscene: mode !== 'night_infiltration',
+      targetRoomId,
     });
   };
 
@@ -763,6 +1138,7 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
       npcStates: s.npcStates,
     };
     saveLiveSaveSlot(slot);
+    stampLocalUpdatedAtMs();
     setSavedSlotExists(true);
     pushToast('SaveGameDao', `Progres disimpan (${slot.savedAt})`, 'success');
   };
@@ -900,14 +1276,17 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
   const activeSchema =
     snapshot.missionMode === 'romance_vn'
       ? ROMANCE_CAMPUS_SCHEMA
-      : snapshot.missionMode === 'chapter_2'
-        ? CHAPTER_2_WORLD_SCHEMA
-        : worldSchema;
+      : snapshot.missionMode === 'night_infiltration'
+        ? NIGHT_INFILTRATION_WORLD_SCHEMA
+        : snapshot.missionMode === 'chapter_2'
+          ? CHAPTER_2_WORLD_SCHEMA
+          : worldSchema;
   const activeRoomName =
     activeSchema.rooms.find((r) => r.id === snapshot.activeRoomId)?.name ?? snapshot.activeRoomId;
   const lightingInfo = computeDayNightLighting(studioPrefs.timeMinutes);
   const isEn = studioPrefs.locale === 'en';
   const isRomance = snapshot.missionMode === 'romance_vn';
+  const isNightInfil = snapshot.missionMode === 'night_infiltration';
   const scheduleSlotLabel =
     snapshot.scheduleSlotKey === 'morning'
       ? 'Pagi'
@@ -931,39 +1310,306 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
     }
   };
 
-  const handleSyncRecProgress = useCallback((nextProgress: RomanceProgressDao) => {
-    if (relEngineRef.current) {
-      relEngineRef.current.syncExternalProgress(nextProgress);
-    } else {
-      engineRef.current?.updateRomanceProgress(nextProgress);
-    }
-  }, []);
+  const handleSyncRecProgress = useCallback(
+    (nextProgress: RomanceProgressDao) => {
+      stampLocalUpdatedAtMs();
+      const levelUps = detectStatLevelUps(prevStatsRef.current, nextProgress.studentStats);
+      prevStatsRef.current = { ...nextProgress.studentStats };
+      if (levelUps.length > 0) {
+        const top = levelUps[0];
+        setLevelUpBanner(top);
+        audioControllerRef.current?.playEventFanfare();
+        pushToast(
+          `Stat Level Up! ${top.label}`,
+          `Naik ke Lv.${top.newLevel} (${top.value}/100)!`,
+          'success'
+        );
+        window.setTimeout(() => {
+          setLevelUpBanner((cur) => (cur?.stat === top.stat && cur.newLevel === top.newLevel ? null : cur));
+        }, 4500);
+      }
+
+      if (relEngineRef.current) {
+        relEngineRef.current.syncExternalProgress(nextProgress);
+      } else {
+        engineRef.current?.updateRomanceProgress(nextProgress);
+      }
+    },
+    [pushToast]
+  );
 
   const handleLaunchNightCameraMission = useCallback(
     (roomId: string, contractTitle: string) => {
       setShowNightCameraHub(false);
       setPixelVnMode(false);
-      const targetMode: MissionMode =
-        roomId === 'campus_observatory' ? 'chapter_2' : 'chapter_1';
       engineRef.current?.startMission({
-        mode: targetMode,
+        mode: 'night_infiltration',
         studioSchema: worldSchema,
+        targetRoomId: roomId,
         withCutscene: false,
       });
-      if (roomId !== 'campus_observatory') {
-        engineRef.current?.navigateToRoom(roomId);
-      }
       pushToast(
-        `Misi Kamera Malam: ${contractTitle}`,
-        'Gunakan [Space] Foto DSLR saat mendekati target atau bukti dokumen!',
+        `Infiltrasi Kamar: ${contractTitle}`,
+        'Bobol pintu kamar target [E], potret/rekam rahasia diam-diam [Space], lalu kabur ke Koridor Utama!',
         'info'
       );
     },
     [pushToast, worldSchema]
   );
 
+  // Sync activeAliasId to both engines whenever RomanceProgress changes
+  useEffect(() => {
+    const progAlias = relSnapshot.progress.activeAliasId ?? 'casual_student';
+    setActiveAliasId(progAlias);
+    engineRef.current?.setActiveAliasId(progAlias);
+  }, [relSnapshot.progress.activeAliasId]);
+
+  // Emergent Campus Events: periodic procedural spawn & 1s countdown resolution
+  useEffect(() => {
+    if (showPrologueDirector || !relSnapshot.progress.nameConfirmed) return;
+    if (activeEmergentEvent) return;
+
+    const spawnDelay = window.setTimeout(() => {
+      const curProg = relEngineRef.current?.getProgress();
+      if (!curProg) return;
+      const spawned = spawnEmergentCampusEvent(curProg, snapshotRef.current?.scheduleSlotKey ?? 'afternoon');
+      setActiveEmergentEvent(spawned);
+      pushToast('Event Kampus Muncul!', `${spawned.title} · Waktu ${spawned.remainingSec} detik`, 'info');
+    }, 18000);
+
+    return () => window.clearTimeout(spawnDelay);
+  }, [activeEmergentEvent, pushToast, relSnapshot.progress.nameConfirmed, showPrologueDirector]);
+
+  const isEmergentActive = Boolean(activeEmergentEvent);
+  useEffect(() => {
+    if (!isEmergentActive) return;
+    const interval = window.setInterval(() => {
+      setActiveEmergentEvent((prev) =>
+        prev ? { ...prev, remainingSec: Math.max(0, prev.remainingSec - 1) } : null
+      );
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [isEmergentActive]);
+
+  useEffect(() => {
+    if (!activeEmergentEvent || activeEmergentEvent.remainingSec > 0) return;
+    const curProg = relEngineRef.current?.getProgress();
+    if (curProg) {
+      const { nextProgress: failedProg } = resolveEmergentCampusEvent(
+        curProg,
+        activeEmergentEvent,
+        false
+      );
+      handleSyncRecProgress(failedProg);
+      setRiskFxType('tense_shutter');
+      pushToast(
+        'Event Kampus Terlewat',
+        `Batas waktu ${activeEmergentEvent.title} habis · Tekanan sosial meningkat.`,
+        'warning'
+      );
+    }
+    setActiveEmergentEvent(null);
+  }, [activeEmergentEvent, handleSyncRecProgress, pushToast]);
+
+  const handleCompleteEmergentEvent = useCallback(
+    (evt: ActiveEmergentEvent) => {
+      const curProg = relEngineRef.current?.getProgress() ?? relSnapshot.progress;
+      const { nextProgress } = resolveEmergentCampusEvent(curProg, evt, true);
+      handleSyncRecProgress(nextProgress);
+      setActiveEmergentEvent(null);
+      audioControllerRef.current?.playEventFanfare();
+      pushToast(
+        'Event Kampus Tuntas!',
+        `${evt.title}: +¢${evt.rewardCoins} · +${evt.rewardAffinity}% Afeksi · -Tekanan Sosial`,
+        'success'
+      );
+    },
+    [handleSyncRecProgress, pushToast, relSnapshot.progress]
+  );
+
+  const handleUseSupply = useCallback(
+    (supplyId: DailySupplyId) => {
+      const curProg = relEngineRef.current?.getProgress() ?? relSnapshot.progress;
+      const res = applyUseDailySupply(curProg, supplyId);
+      if (!res.ok) {
+        pushToast('Suplai Tidak Tersedia', res.message, 'warning');
+        return;
+      }
+      handleSyncRecProgress(res.nextProgress);
+      audioControllerRef.current?.playMenuSelect('confirm');
+      pushToast('Suplai Digunakan', res.message, 'success');
+    },
+    [handleSyncRecProgress, pushToast, relSnapshot.progress]
+  );
+
+  const unreadPhoneBadgeCount =
+    (relSnapshot.progress.consequenceState?.activePenalty ? 1 : 0) +
+    (relSnapshot.progress.rentState?.overdue ? 1 : 0) +
+    (relSnapshot.progress.mysteryArc?.climaxUnlocked &&
+    !relSnapshot.progress.mysteryArc?.resolvedEnding
+      ? 1
+      : 0);
+
+  const vnAutoSaveLabel = pixelVnMode
+    ? vnAutoSaveState.status === 'saving'
+      ? 'Auto-save...'
+      : vnAutoSaveState.lastSavedLabel
+        ? `Auto-save ${vnAutoSaveState.lastSavedLabel}`
+        : 'Auto-save 15d'
+    : null;
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
+      <CompactUIContainer
+        mode={pixelVnMode ? 'vn' : '2d'}
+        dayLabel={relSnapshot.dayLabel}
+        roomLabel={activeRoomName}
+        clockLabel={
+          studioPrefs.schedulingEnabled
+            ? formatMinutesToHHMM(studioPrefs.timeMinutes)
+            : 'Off'
+        }
+        slotKey={snapshot.scheduleSlotKey}
+        progress={relSnapshot.progress}
+        suspicionPct={
+          pixelVnMode
+            ? Math.round(relSnapshot.progress.exposureRate ?? 0)
+            : Math.round(snapshot.suspicion * 100)
+        }
+        photoCount={photoGallery.length}
+        unreadPhoneCount={unreadPhoneBadgeCount}
+        empCharges={snapshot.empCharges}
+        decoyCharges={snapshot.decoyCharges}
+        smokeCharges={snapshot.smokeCharges}
+        viewfinderActive={snapshot.viewfinderActive}
+        isSneaking={snapshot.isSneaking}
+        isMuted={studioPrefs.muted}
+        bgmPlaying={bgmPlaying}
+        offlineQueueCount={offlineQueueCount}
+        studioModeEnabled={studioModeEnabled}
+        show2dDebugDrawer={show2dDebugDrawer}
+        autoSaveStatus={vnAutoSaveState}
+        onOpenCalendar={() => setShowWeekendCalendar(true)}
+        onSwitchMode={() => {
+          if (pixelVnMode) {
+            setPixelVnMode(false);
+            engineRef.current?.setPhase('TITLE_MENU');
+          } else {
+            setPixelVnMode(true);
+            handleStartMission('romance_vn');
+          }
+        }}
+        onLaunchEmergency={() => {
+          const p = relSnapshot.progress.consequenceState?.activePenalty;
+          if (p) {
+            setPixelVnMode(true);
+            relEngineRef.current?.startConsequenceScene(p);
+          }
+        }}
+        onPrimaryContextAction={() => {
+          if (pixelVnMode) {
+            engineRef.current?.restAtCafeOrNextDay();
+            if (engineRef.current) {
+              const nextProg = engineRef.current.getSnapshot().romanceProgress;
+              relEngineRef.current?.syncExternalProgress(nextProg);
+              if (nextProg.consequenceState?.activePenalty === 'rent_overdue') {
+                setPixelVnMode(true);
+                relEngineRef.current?.startConsequenceScene('rent_overdue');
+              } else if (nextProg.rentState?.overdue) {
+                setShowRentDueModal(true);
+              }
+            }
+          } else {
+            engineRef.current?.triggerContextAction();
+          }
+        }}
+        onSnapPhoto={() => engineRef.current?.triggerPhoto()}
+        onOpenPhone={() =>
+          openPhoneAtTab(relSnapshot.progress.consequenceState?.activePenalty ? 'rent' : 'mystery')
+        }
+        onOpenGiftShop={() => setShowGiftShop(true)}
+        onOpenAlias={() => setShowAliasModal(true)}
+        onUseSupply={handleUseSupply}
+        onTriggerEmp={() => engineRef.current?.triggerEmp()}
+        onTriggerDecoy={() => engineRef.current?.triggerDecoy()}
+        onTriggerSmoke={() => engineRef.current?.triggerSmoke()}
+        onToggleViewfinder={() => {
+          const vfUnlock = isPlayerFeatureUnlocked(
+            snapshot.romanceProgress,
+            'viewfinder_training'
+          );
+          if (!vfUnlock.unlocked) {
+            pushToast('Viewfinder Terkunci', vfUnlock.reason, 'warning');
+            return;
+          }
+          engineRef.current?.toggleViewfinder();
+        }}
+        onToggleSneak={() => engineRef.current?.toggleSneak()}
+        onOpenCaseMap={() => setShowCaseMapModal(true)}
+        onOpenJournal={() => setShowJournalModal(true)}
+        onOpenArchives={() => setShowArchivesModal(true)}
+        onOpenCampusHub={() => setShowCampusLifeHub(true)}
+        onOpenNightHub={() => {
+          const check = isPlayerFeatureUnlocked(relSnapshot.progress, 'night_infiltration');
+          if (!check.unlocked) {
+            pushToast('Portal Kamera Malam Terkunci', check.reason, 'warning');
+            return;
+          }
+          setShowNightCameraHub(true);
+        }}
+        onOpenJoggingCombat={() => {
+          const check = isPlayerFeatureUnlocked(relSnapshot.progress, 'campus_shop_jobs');
+          if (!check.unlocked) {
+            pushToast('Jogging & Kombat Terkunci', check.reason, 'warning');
+            return;
+          }
+          setJoggingInitialEnemyId(null);
+          setShowJoggingCombat(true);
+        }}
+        onOpenGallery={() => setShowGalleryModal(true)}
+        onOpenSafeHouse={() => setShowSafeHouse(true)}
+        onOpenLeaderboard={() => setShowLeaderboard(true)}
+        onOpenAchievements={() => setShowAchievementsModal(true)}
+        onOpenRelationshipDashboard={() => setShowRelationshipDashboard(true)}
+        onOpenCloudSave={() => setShowCloudSaveModal(true)}
+        onToggleAudio={() => {
+          if (pixelVnMode && audioControllerRef.current) {
+            const playing = audioControllerRef.current.toggleBgm();
+            if (playing && studioPrefs.muted) {
+              handleChangeStudioPrefs({ ...studioPrefs, muted: false });
+            }
+          } else {
+            handleChangeStudioPrefs({ ...studioPrefs, muted: !studioPrefs.muted });
+          }
+        }}
+        onSaveLocal={snapshot.phase === 'PLAYING' ? handleSaveCurrentGame : undefined}
+        onPauseMission={
+          snapshot.phase === 'PLAYING' ? () => engineRef.current?.setPhase('PAUSED') : undefined
+        }
+        onOpenStudioSettings={() => setShowStudioModal(true)}
+        onToggle2dDebugDrawer={() => setShow2dDebugDrawer((v) => !v)}
+      >
+      <div className="space-y-3">
+      {/* HUD Stat Level-Up Notification Banner */}
+      {levelUpBanner && (
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-emerald-950/85 border border-emerald-400/70 text-emerald-100 shadow-lg">
+          <div className="flex items-center gap-2.5 text-xs font-mono">
+            <ArrowUpCircle className="w-4 h-4 text-emerald-300 shrink-0" />
+            <span className="font-bold">
+              LEVEL UP! {levelUpBanner.label.toUpperCase()} Lv.{levelUpBanner.prevLevel} → Lv.{levelUpBanner.newLevel}
+            </span>
+            <span className="text-emerald-300 tabular-nums">({levelUpBanner.value}/100)</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLevelUpBanner(null)}
+            className="text-emerald-300 hover:text-white"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Primary Full-Screen Pixel Visual Novel Stage */}
       {pixelVnMode && relEngineRef.current && portraitManagerRef.current && (
         <PixelVnStage
@@ -974,8 +1620,26 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
           activeRoomId={snapshot.activeRoomId}
           slotKey={snapshot.scheduleSlotKey}
           studioPrefs={studioPrefs}
+          environment={snapshot.environment}
           photoCount={photoGallery.length}
-          show2dDebugDrawer={show2dDebugDrawer}
+          show2dDebugDrawer={studioModeEnabled && show2dDebugDrawer}
+          studioModeEnabled={studioModeEnabled}
+          autoSaveLabel={vnAutoSaveLabel}
+          activeEmergentEvent={activeEmergentEvent}
+          onCompleteEmergentEvent={handleCompleteEmergentEvent}
+          onOpenAliasModal={() => setShowAliasModal(true)}
+          onOpenJournalModal={() => setShowJournalModal(true)}
+          onOpenArchivesModal={() => setShowArchivesModal(true)}
+          unreadPhoneCount={unreadPhoneBadgeCount}
+          onOpenPhone={() =>
+            openPhoneAtTab(relSnapshot.progress.consequenceState?.activePenalty ? 'rent' : 'mystery')
+          }
+          onOpenCaseBoard={() => openPhoneAtTab('mystery')}
+          onOpenCaseMap={() => setShowCaseMapModal(true)}
+          onLaunchConsequenceScene={() => {
+            const p = relSnapshot.progress.consequenceState?.activePenalty;
+            if (p) relEngineRef.current?.startConsequenceScene(p);
+          }}
           onSelectRoom={(roomId) => engineRef.current?.navigateToRoom(roomId)}
           onLaunchMiniGame={(mode, charId) => {
             engineRef.current?.setPhase('MINI_GAME');
@@ -989,7 +1653,25 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
           onOpenCgMemoryGallery={() => setShowCgMemoryGallery(true)}
           onOpenChiptuneMixer={() => setShowChiptuneMixer(true)}
           onOpenCampusLifeHub={() => setShowCampusLifeHub(true)}
-          onOpenNightCameraHub={() => setShowNightCameraHub(true)}
+          onOpenNightCameraHub={() => {
+            const check = isPlayerFeatureUnlocked(relSnapshot.progress, 'night_infiltration');
+            if (!check.unlocked) {
+              pushToast('Portal Kamera Malam Terkunci', check.reason, 'warning');
+              return;
+            }
+            setShowNightCameraHub(true);
+          }}
+          onOpenJoggingCombat={() => {
+            const check = isPlayerFeatureUnlocked(relSnapshot.progress, 'campus_shop_jobs');
+            if (!check.unlocked) {
+              pushToast('Jogging & Kombat Terkunci', check.reason, 'warning');
+              return;
+            }
+            setJoggingInitialEnemyId(null);
+            setShowJoggingCombat(true);
+          }}
+          onOpenCloudSave={() => setShowCloudSaveModal(true)}
+          offlineQueueCount={offlineQueueCount}
           onOpenStudioSettings={() => setShowStudioModal(true)}
           onToggle2dDebugDrawer={() => setShow2dDebugDrawer((v) => !v)}
           onSwitchToStealth={() => {
@@ -1001,167 +1683,27 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
             if (engineRef.current) {
               const nextProg = engineRef.current.getSnapshot().romanceProgress;
               relEngineRef.current?.syncExternalProgress(nextProg);
-              if (nextProg.rentState?.overdue) {
+              if (nextProg.consequenceState?.activePenalty === 'rent_overdue') {
+                setPixelVnMode(true);
+                relEngineRef.current?.startConsequenceScene('rent_overdue');
+              } else if (nextProg.rentState?.overdue) {
                 setShowRentDueModal(true);
               }
             }
           }}
           onSnapMemoryPhoto={() => engineRef.current?.triggerPhoto()}
+          onUpdateProgress={handleSyncRecProgress}
+          onToast={pushToast}
         />
       )}
 
-      {/* Top Unified Mission + Studio Module Bar (shown in Stealth/2D or when Debug Drawer is open) */}
-      {(!pixelVnMode || show2dDebugDrawer) && (
+      {/* 2D Stealth / Studio Debug Viewport */}
+      {(!pixelVnMode || (studioModeEnabled && show2dDebugDrawer)) && (
         <>
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#121722] border border-[#1e2638] rounded-xl px-4 py-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span
-            className={`text-sm font-bold font-['Plus_Jakarta_Sans'] ${
-              isRomance ? 'text-rose-300' : 'text-slate-100'
-            }`}
-          >
-            {isRomance ? 'Campus Heartbeat: VN' : 'REC: Shadow Protocol'}
-          </span>
-          <span className="text-slate-600">·</span>
-          <span className="text-xs font-mono text-sky-300">{activeRoomName}</span>
-          <span className="text-slate-600">·</span>
-          <span className="text-xs font-mono tabular-nums text-amber-300 inline-flex items-center gap-1">
-            <Clock className="w-3.5 h-3.5" />
-            {studioPrefs.schedulingEnabled
-              ? `${formatMinutesToHHMM(studioPrefs.timeMinutes)} (${scheduleSlotLabel})`
-              : 'Schedule Off'}
-          </span>
-          <span className="text-slate-600">·</span>
-          <span className="text-xs font-mono tabular-nums text-slate-300">
-            {snapshot.telemetry.fps} FPS
-          </span>
-          <span className="text-slate-600">·</span>
-          {isRomance ? (
-            <span className="text-xs font-mono tabular-nums text-rose-300">
-              Hari #{snapshot.romanceProgress.dayCount} · {snapshot.romanceProgress.allowanceCoins} Koin
-            </span>
-          ) : (
-            <span className="text-xs font-mono tabular-nums text-amber-300">
-              Scrap: {progression.intelScrap}
-            </span>
-          )}
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {!pixelVnMode && (
-            <button
-              type="button"
-              onClick={() => {
-                setPixelVnMode(true);
-                handleStartMission('romance_vn');
-              }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400/50 hover:bg-amber-500/30 text-xs font-bold text-amber-200 whitespace-nowrap shrink-0"
-            >
-              <Heart className="w-3.5 h-3.5 text-rose-400" />
-              Kembali ke Pixel VN
-            </button>
-          )}
-          {isRomance && (
-            <button
-              type="button"
-              onClick={() => setShowGiftShop(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 hover:bg-rose-500/25 text-xs font-medium text-rose-200 whitespace-nowrap shrink-0"
-            >
-              <Gift className="w-3.5 h-3.5" />
-              Toko Hadiah
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setShowCampusLifeHub(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/35 hover:bg-amber-500/25 text-xs font-medium text-amber-200 whitespace-nowrap shrink-0"
-          >
-            <Home className="w-3.5 h-3.5" />
-            Kampus &amp; Sewa
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowNightCameraHub(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-500/15 border border-sky-500/35 hover:bg-sky-500/25 text-xs font-medium text-sky-200 whitespace-nowrap shrink-0"
-          >
-            <Camera className="w-3.5 h-3.5" />
-            REC Kamera ({relSnapshot.progress.capturedMediaQueue.filter((m) => !m.uploaded).length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowSafeHouse(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/35 hover:bg-amber-500/25 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0"
-          >
-            <Wrench className="w-3.5 h-3.5" />
-            Safe House
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowLeaderboard(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] hover:border-amber-400/50 text-xs text-slate-200 whitespace-nowrap shrink-0"
-          >
-            <Trophy className="w-3.5 h-3.5 text-amber-400" />
-            Speedrun
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowGalleryModal(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] text-xs text-purple-300 whitespace-nowrap shrink-0"
-          >
-            <ImageIcon className="w-3.5 h-3.5" />
-            CG ({photoGallery.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowAchievementsModal(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] text-xs text-amber-300 whitespace-nowrap shrink-0"
-          >
-            <Award className="w-3.5 h-3.5" />
-            {unlockedAchievements.length}/{ACHIEVEMENTS.length}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowStudioModal(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/15 border border-sky-500/35 hover:bg-sky-500/25 text-xs font-semibold text-sky-300 whitespace-nowrap shrink-0"
-          >
-            <Sliders className="w-3.5 h-3.5" />
-            {isEn ? 'Studio Settings' : 'Pengaturan Modul'}
-          </button>
-          <button
-            type="button"
-            onClick={() => handleChangeStudioPrefs({ ...studioPrefs, muted: !studioPrefs.muted })}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] text-xs text-slate-200 whitespace-nowrap shrink-0"
-          >
-            {studioPrefs.muted ? (
-              <VolumeX className="w-3.5 h-3.5 text-slate-400" />
-            ) : (
-              <Volume2 className="w-3.5 h-3.5 text-sky-400" />
-            )}
-          </button>
-          {snapshot.phase === 'PLAYING' && (
-            <>
-              <button
-                type="button"
-                onClick={handleSaveCurrentGame}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-500/35 text-xs font-medium text-cyan-300 whitespace-nowrap shrink-0"
-              >
-                <Save className="w-3.5 h-3.5" />
-                Save
-              </button>
-              <button
-                type="button"
-                onClick={() => engineRef.current?.setPhase('PAUSED')}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] text-xs font-medium text-slate-200 whitespace-nowrap shrink-0"
-              >
-                <Pause className="w-3.5 h-3.5" />
-                Pause
-              </button>
-            </>
-          )}
-        </div>
-      </div>
 
-      {/* Unified GameEngine Sandbox Debug Layers & Live Inspector Toggle Bar */}
+      {/* Unified GameEngine Sandbox Debug Layers & Live Inspector Toggle Bar (Studio Mode only) */}
+      {studioModeEnabled && (
       <div className="bg-[#0c1018] border border-[#1e2638] rounded-xl px-3.5 py-2.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -1234,6 +1776,68 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
           </div>
         </div>
 
+        {/* Sandbox Weather & Blackout Controls */}
+        <div className="pt-2 border-t border-[#1a2234] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mr-1">
+              Cuaca &amp; Blackout Sandbox:
+            </span>
+            {(
+              [
+                { id: 'clear', label: 'Cerah', icon: Sun },
+                { id: 'rain', label: 'Hujan (-35% Suara)', icon: CloudRain },
+                { id: 'fog', label: 'Kabut (-32% Pandang)', icon: CloudFog },
+              ] as Array<{ id: WeatherCondition; label: string; icon: React.ComponentType<{ className?: string }> }>
+            ).map((w) => {
+              const Icon = w.icon;
+              const active = snapshot.environment.weather === w.id;
+              return (
+                <button
+                  key={w.id}
+                  type="button"
+                  onClick={() => engineRef.current?.setWeatherOverride(w.id)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    active
+                      ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                      : 'bg-[#121722] border-[#1e2638] text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className="w-3 h-3" />
+                  {w.label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => engineRef.current?.toggleBlackout()}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                snapshot.environment.blackoutActive
+                  ? 'bg-rose-500/20 border-rose-400 text-rose-200'
+                  : 'bg-[#121722] border-[#1e2638] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <ZapOff className="w-3 h-3" />
+              {snapshot.environment.blackoutActive
+                ? `Blackout (${Math.ceil(snapshot.environment.blackoutSecondsLeft)}s)`
+                : 'Picu Padam Listrik'}
+            </button>
+            <button
+              type="button"
+              onClick={() => engineRef.current?.setAutoWeather(!snapshot.environment.autoWeatherEnabled)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-mono whitespace-nowrap ${
+                snapshot.environment.autoWeatherEnabled
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-[#121722] border-[#1e2638] text-slate-500'
+              }`}
+            >
+              Auto Cuaca: {snapshot.environment.autoWeatherEnabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+          <span className="text-[11px] font-mono tabular-nums text-slate-400">
+            Visibilitas {Math.round(snapshot.environment.visionMultiplier * 100)}% · Suara {Math.round(snapshot.environment.noiseMultiplier * 100)}%
+          </span>
+        </div>
+
         {/* Real-Time Engine Debug Inspector Panel */}
         {debugState.liveInspectorPanel && (
           <div className="pt-2 border-t border-[#1a2234] grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px] font-mono tabular-nums">
@@ -1268,12 +1872,26 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
           </div>
         )}
       </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Game Viewport */}
         <div className="lg:col-span-8 space-y-3">
           <div className="relative rounded-2xl overflow-hidden border border-[#243048] bg-[#080b12]">
-            <canvas ref={canvasRef} width={680} height={420} className="w-full h-auto block" />
+            <canvas
+              ref={canvasRef}
+              width={680}
+              height={420}
+              onClick={(e) => {
+                const canvas = canvasRef.current;
+                if (!canvas || !engineRef.current) return;
+                const rect = canvas.getBoundingClientRect();
+                const cx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * canvas.width;
+                const cy = ((e.clientY - rect.top) / Math.max(1, rect.height)) * canvas.height;
+                engineRef.current.handleCanvasClick(cx, cy);
+              }}
+              className="w-full h-auto block cursor-pointer"
+            />
 
             {flashActive && (
               <div className="absolute inset-0 bg-white/85 pointer-events-none z-20" />
@@ -1297,6 +1915,19 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                     <div className="text-[11px] opacity-90 leading-snug">{toast.detail}</div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Auto-Save Bottom-Right Toast with 2.5s Fade-Out */}
+            {vnAutoSaveState.status !== 'idle' && (
+              <div className="absolute bottom-16 right-3 sm:right-5 z-40 px-3.5 py-2 rounded-xl bg-emerald-950/95 border border-emerald-500/60 text-emerald-100 shadow-2xl backdrop-blur-md flex items-center gap-2.5 text-xs font-mono animate-in fade-in slide-in-from-bottom-2 duration-200 pointer-events-none">
+                <Save className="w-4 h-4 text-emerald-300 animate-pulse shrink-0" />
+                <div>
+                  <div className="font-bold text-[11px]">Auto-save Affinitas</div>
+                  <div className="text-[10px] text-emerald-300">
+                    {vnAutoSaveState.status === 'saving' ? 'Menyimpan...' : `Tersimpan (${vnAutoSaveState.lastSavedLabel ?? ''})`}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1375,27 +2006,105 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                         <span className="text-sky-300">
                           {studioPrefs.shaderEnabled ? studioPrefs.shaderMode.toUpperCase() : 'NO-SHADER'}
                         </span>
+                        <span className="text-slate-600">|</span>
+                        <span
+                          className={
+                            snapshot.environment.blackoutActive
+                              ? 'text-rose-300'
+                              : snapshot.environment.weather !== 'clear'
+                                ? 'text-sky-300'
+                                : 'text-slate-300'
+                          }
+                        >
+                          {snapshot.environment.weatherLabel}
+                          {snapshot.environment.photoScoreMultiplier > 1
+                            ? ` (${snapshot.environment.bonusLabel})`
+                            : ''}
+                        </span>
                       </div>
 
                       <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0c1018]/90 border border-[#243048] text-xs font-mono tabular-nums text-slate-200">
-                        <Zap className="w-3.5 h-3.5 text-sky-400" />
-                        <span>EMP:{snapshot.empCharges}</span>
-                        <span className="text-slate-600">|</span>
-                        <span>Decoy:{snapshot.decoyCharges}</span>
-                        <span className="text-slate-600">|</span>
-                        <span>Smoke:{snapshot.smokeCharges}</span>
-                        <span className="text-slate-600">|</span>
-                        <Camera className="w-3.5 h-3.5 text-purple-400" />
-                        <span>{snapshot.photoCount}</span>
-                        <span className="text-slate-600">|</span>
-                        <KeyRound
-                          className={`w-3.5 h-3.5 ${
-                            snapshot.flags.has_lvl2_keycard ? 'text-amber-300' : 'text-slate-500'
-                          }`}
-                        />
+                        {isNightInfil ? (
+                          <>
+                            <Camera className="w-3.5 h-3.5 text-sky-400" />
+                            <span>
+                              Terekam: {snapshot.capturedInfilRoomIds.length}/{NIGHT_INFILTRATION_TARGETS.length} Kamar
+                            </span>
+                            <span className="text-slate-600">|</span>
+                            <span className="text-emerald-300">
+                              Baterai {snapshot.romanceProgress.cameraGear.currentBattery}%
+                            </span>
+                            <span className="text-slate-600">|</span>
+                            <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+                            <span>{snapshot.unlockedDoorIds.length} Kunci</span>
+                          </>
+                        ) : (
+                          <>
+                            <Zap className="w-3.5 h-3.5 text-sky-400" />
+                            <span>EMP:{snapshot.empCharges}</span>
+                            <span className="text-slate-600">|</span>
+                            <span>Decoy:{snapshot.decoyCharges}</span>
+                            <span className="text-slate-600">|</span>
+                            <span>Smoke:{snapshot.smokeCharges}</span>
+                            <span className="text-slate-600">|</span>
+                            <Camera className="w-3.5 h-3.5 text-purple-400" />
+                            <span>{snapshot.photoCount}</span>
+                            <span className="text-slate-600">|</span>
+                            <KeyRound
+                              className={`w-3.5 h-3.5 ${
+                                snapshot.flags.has_lvl2_keycard ? 'text-amber-300' : 'text-slate-500'
+                              }`}
+                            />
+                          </>
+                        )}
                       </div>
                     </>
                   )}
+                </div>
+
+                {/* Live REC Camera Viewfinder & Dynamic Rumor Patrol Strip */}
+                {(snapshot.recCameraAim ||
+                  (snapshot.romanceProgress.rumorPatrolOverride &&
+                    snapshot.romanceProgress.rumorPatrolOverride.roomId === snapshot.activeRoomId)) && (
+                  <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none z-10">
+                    {snapshot.recCameraAim && (
+                      <div
+                        className={`px-3 py-1.5 rounded-lg border text-[11px] font-mono tabular-nums backdrop-blur-sm flex flex-wrap items-center gap-2.5 ${
+                          snapshot.recCameraAim.readyToSnap
+                            ? 'bg-emerald-950/90 border-emerald-400/80 text-emerald-100'
+                            : !snapshot.recCameraAim.inBlindSpot
+                              ? 'bg-rose-950/90 border-rose-400/80 text-rose-100'
+                              : 'bg-[#0c1018]/90 border-amber-400/70 text-amber-100'
+                        }`}
+                      >
+                        <Camera className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-bold">{snapshot.recCameraAim.targetLabel}</span>
+                        <span className="text-slate-400">·</span>
+                        <span>
+                          Jarak {snapshot.recCameraAim.distancePx}/{snapshot.recCameraAim.maxRangePx}px
+                        </span>
+                        <span className="text-slate-400">·</span>
+                        <span>Sudut NPC {snapshot.recCameraAim.angleDeltaDeg}°</span>
+                        <span className="text-slate-400">·</span>
+                        <span className="font-bold">{snapshot.recCameraAim.statusLabel}</span>
+                      </div>
+                    )}
+                    {snapshot.romanceProgress.rumorPatrolOverride &&
+                      snapshot.romanceProgress.rumorPatrolOverride.roomId === snapshot.activeRoomId && (
+                        <div className="px-2.5 py-1.5 rounded-lg bg-purple-950/90 border border-purple-400/75 text-[11px] font-mono text-purple-100 tabular-nums">
+                          Rumor Aktif: {snapshot.romanceProgress.rumorPatrolOverride.label} (x
+                          {snapshot.romanceProgress.rumorPatrolOverride.speedMult.toFixed(2)} speed)
+                        </div>
+                      )}
+                  </div>
+                )}
+
+                {/* Active Story Objective Corner HUD Banner in 2D Mode */}
+                <div className="absolute top-14 right-3 pointer-events-auto z-10">
+                  <ObjectiveBanner
+                    progress={snapshot.romanceProgress}
+                    onOpenCaseMap={() => setShowCaseMapModal(true)}
+                  />
                 </div>
 
                 {/* Interactive Quest HUD Overlay */}
@@ -1438,6 +2147,12 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                   </div>
                 )}
 
+                {snapshot.isHiddenInLocker && (
+                  <div className="absolute top-14 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-lg bg-emerald-950/95 border border-emerald-400 text-emerald-200 text-xs font-mono font-bold shadow-lg whitespace-nowrap z-20">
+                    TERSEMBUNYI DI DALAM LOKER (Aman dari Kerucut Penglihatan) · Tekan [E] untuk Keluar
+                  </div>
+                )}
+
                 {snapshot.contextHint && (
                   <div className="absolute bottom-14 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-lg bg-sky-500 text-slate-950 text-xs font-bold shadow-lg whitespace-nowrap">
                     {snapshot.contextHint}
@@ -1455,15 +2170,15 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
 
             {/* Title Menu Overlay (Featured Romantic VN Mode + Optional Stealth Modes) */}
             {snapshot.phase === 'TITLE_MENU' && (
-              <div className="absolute inset-0 bg-[#080b12]/92 backdrop-blur-sm flex items-center justify-center p-4 z-30 overflow-y-auto">
-                <div className="max-w-lg w-full bg-[#121722] border border-[#243048] rounded-2xl p-4 sm:p-5 space-y-3.5">
-                  <div className="flex items-start justify-between gap-3">
+              <div className="absolute inset-0 bg-[#080b12]/94 backdrop-blur-sm flex items-start sm:items-center justify-center p-2.5 sm:p-4 z-30 overflow-y-auto">
+                <div className="max-w-lg w-full bg-[#121722] border border-[#243048] rounded-2xl p-3.5 sm:p-5 space-y-3 my-auto">
+                  <div className="flex items-start justify-between gap-2">
                     <div>
-                      <h3 className="text-base sm:text-lg font-bold text-white font-['Plus_Jakarta_Sans']">
-                        Campus Heartbeat VN &amp; Shadow Protocol
+                      <h3 className="text-sm sm:text-base font-bold text-white font-['Plus_Jakarta_Sans']">
+                        Campus Heartbeat &amp; Shadow Protocol
                       </h3>
                       <p className="text-[11px] text-slate-400 mt-0.5">
-                        GameEngine Terpadu · Auto-SaveDAO · Jadwal 24 Jam &amp; Mode Stealth Opsional
+                        Pilih mode utama Visual Novel, Infiltrasi Malam, atau Misi Stealth.
                       </p>
                     </div>
                     <div className="text-right font-mono text-xs text-rose-300 tabular-nums shrink-0">
@@ -1472,15 +2187,15 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                   </div>
 
                   {/* Featured Romantic Dating Visual Novel Card */}
-                  <div className="p-3.5 rounded-xl bg-rose-500/12 border border-rose-500/45 space-y-2.5">
-                    <div className="flex items-start justify-between gap-2">
+                  <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/45 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                       <div>
                         <div className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-300">
                           <Heart className="w-3.5 h-3.5 fill-rose-400/40" />
-                          <span>Mode Utama: Kencan Romantis Visual Novel</span>
+                          <span>Mode Utama: Visual Novel Kampus</span>
                         </div>
                         <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
-                          3 Rute Karakter (Rina, Nadia, Kaito), jadwal kampus 24 jam, hadiah favorit, mini-game kafe, foto kenangan &amp; Ending CG.
+                          5 rute karakter, jadwal 24 jam, mini-game &amp; Ending CG.
                         </p>
                       </div>
                       <button
@@ -1489,15 +2204,15 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                           setPixelVnMode(true);
                           handleStartMission('romance_vn');
                         }}
-                        className="px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 text-xs font-bold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+                        className="min-h-[42px] px-3.5 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 text-xs font-bold whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
                       >
                         <Play className="w-3.5 h-3.5" />
-                        Main Pixel VN Penuh Layar
+                        Main Pixel VN
                       </button>
                     </div>
-                    <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums pt-1 border-t border-rose-500/20">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px] font-mono tabular-nums pt-1.5 border-t border-rose-500/20">
                       {ROMANCE_CHARACTERS.map((ch) => (
-                        <div key={ch.id} className="text-slate-200">
+                        <div key={ch.id} className="text-slate-200 truncate">
                           <span style={{ color: ch.color }}>{ch.name}:</span>{' '}
                           {snapshot.romanceProgress.affectionMap[ch.id] ?? 0}%
                         </div>
@@ -1505,10 +2220,91 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                     </div>
                   </div>
 
+                  {/* Night Camera Break-In & Jogging Combat Modes */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const check = isPlayerFeatureUnlocked(
+                          snapshot.romanceProgress,
+                          'night_infiltration'
+                        );
+                        if (!check.unlocked) {
+                          pushToast('Infiltrasi Malam Terkunci', check.reason, 'warning');
+                          return;
+                        }
+                        handleLaunchNightCameraMission(
+                          NIGHT_INFILTRATION_TARGETS[0].roomId,
+                          'Operasi Kamera Malam (5 Kamar)'
+                        );
+                      }}
+                      className={`p-3 rounded-xl border text-left space-y-1 transition-colors ${
+                        isPlayerFeatureUnlocked(snapshot.romanceProgress, 'night_infiltration').unlocked
+                          ? 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-400/60'
+                          : 'bg-slate-900/70 border-slate-700/70 opacity-75'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs font-bold text-sky-200">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Camera className="w-3.5 h-3.5 text-sky-400" />
+                          Infiltrasi Kamar Malam (5 Lokasi)
+                        </span>
+                        {isPlayerFeatureUnlocked(snapshot.romanceProgress, 'night_infiltration').unlocked ? (
+                          <Play className="w-3.5 h-3.5" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-300">
+                        {isPlayerFeatureUnlocked(snapshot.romanceProgress, 'night_infiltration').unlocked
+                          ? 'Bobol kamar Yuna, Rina, Nadia, Kaede & Kaito, rekam rahasia diam-diam & kabur!'
+                          : isPlayerFeatureUnlocked(snapshot.romanceProgress, 'night_infiltration').reason}
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const check = isPlayerFeatureUnlocked(
+                          snapshot.romanceProgress,
+                          'campus_shop_jobs'
+                        );
+                        if (!check.unlocked) {
+                          pushToast('Jogging & Kombat Terkunci', check.reason, 'warning');
+                          return;
+                        }
+                        setJoggingInitialEnemyId(null);
+                        setShowJoggingCombat(true);
+                      }}
+                      className={`p-3 rounded-xl border text-left space-y-1 transition-colors ${
+                        isPlayerFeatureUnlocked(snapshot.romanceProgress, 'campus_shop_jobs').unlocked
+                          ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/60'
+                          : 'bg-slate-900/70 border-slate-700/70 opacity-75'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs font-bold text-emerald-200">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Swords className="w-3.5 h-3.5 text-emerald-400" />
+                          Jogging &amp; Kombat Turn-Based
+                        </span>
+                        {isPlayerFeatureUnlocked(snapshot.romanceProgress, 'campus_shop_jobs').unlocked ? (
+                          <Play className="w-3.5 h-3.5" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-300">
+                        {isPlayerFeatureUnlocked(snapshot.romanceProgress, 'campus_shop_jobs').unlocked
+                          ? 'Latihan lari kampus & duel giliran melawan rival fotografer atau patroli malam!'
+                          : isPlayerFeatureUnlocked(snapshot.romanceProgress, 'campus_shop_jobs').reason}
+                      </p>
+                    </button>
+                  </div>
+
                   {/* Optional Stealth Campaign & Daily Mode Grid */}
                   <div className="space-y-2">
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                      Mode Opsional: Stealth Protocol (Scrap: {progression.intelScrap})
+                      Misi Klasik: Fasilitas Keamanan (Scrap: {progression.intelScrap})
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <button
@@ -1604,19 +2400,21 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                   >
                     {isEn ? 'Resume' : 'Lanjutkan Bermain'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowStudioModal(true)}
-                    className="w-full py-2 rounded-lg bg-[#0c1018] border border-sky-500/40 text-sky-300 text-xs font-semibold"
-                  >
-                    Pengaturan Modul Studio (SaveDAO)
-                  </button>
+                  {studioModeEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => setShowStudioModal(true)}
+                      className="w-full py-2 rounded-lg bg-[#0c1018] border border-sky-500/40 text-sky-300 text-xs font-semibold"
+                    >
+                      Pengaturan Modul Studio (SaveDAO)
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleSaveCurrentGame}
                     className="w-full py-2 rounded-lg bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-xs font-semibold"
                   >
-                    Simpan ke SaveGameDao
+                    {studioModeEnabled ? 'Simpan ke SaveGameDao' : 'Simpan Progres Lokal'}
                   </button>
                   <button
                     type="button"
@@ -1657,14 +2455,18 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                       {snapshot.phase === 'VICTORY'
                         ? isRomance
                           ? 'Ending CG Romantis Terbuka!'
-                          : 'Ekstraksi Berhasil!'
+                          : isNightInfil
+                            ? 'Infiltrasi Kamar Malam Sukses!'
+                            : 'Ekstraksi Berhasil!'
                         : 'Tertangkap Patroli!'}
                     </h4>
                     <p className="text-xs text-slate-300 mt-1">
                       {snapshot.phase === 'VICTORY'
                         ? isRomance
                           ? `Momen spesial di Atap Observatorium tersimpan ke RomanceProgressDao (${snapshot.romanceProgress.unlockedEndings.length}/${ROMANCE_CHARACTERS.length} Ending).`
-                          : `Rekor speedrun & +${snapshot.scrapEarned + 30} Intel Scrap disimpan ke SaveDAO.`
+                          : isNightInfil
+                            ? `Berhasil merekam ${snapshot.capturedInfilRoomIds.length} kamar rahasia! +35 Koin, +4 Reputasi & +1 Skill Point tersimpan.`
+                            : `Rekor speedrun & +${snapshot.scrapEarned + 30} Intel Scrap disimpan ke SaveDAO.`
                         : 'Patroli keamanan mengunci pergerakan Anda.'}
                     </p>
                   </div>
@@ -1685,6 +2487,15 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                     </div>
                   </div>
                   <div className="flex flex-col gap-2">
+                    {snapshot.phase === 'VICTORY' && isNightInfil && (
+                      <button
+                        type="button"
+                        onClick={() => setShowNightCameraHub(true)}
+                        className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold"
+                      >
+                        Unggah Hasil ke Portal CampusTube →
+                      </button>
+                    )}
                     {snapshot.phase === 'VICTORY' && snapshot.missionMode === 'chapter_1' && (
                       <button
                         type="button"
@@ -1696,7 +2507,12 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => handleStartMission(snapshot.missionMode)}
+                      onClick={() =>
+                        handleStartMission(
+                          snapshot.missionMode,
+                          snapshot.targetNightRoomId ?? undefined
+                        )
+                      }
                       className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold"
                     >
                       <RotateCcw className="w-4 h-4" />
@@ -1715,8 +2531,8 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
             )}
           </div>
 
-          {/* Touch Controls: Analog Joystick / D-Pad + Tactical Gadgets */}
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-[#121722] border border-[#1e2638] rounded-xl p-3">
+          {/* Touch Controls: Analog Joystick / D-Pad + Tactical Stealth Toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 bg-[#121722] border border-[#1e2638] rounded-xl p-2.5 sm:p-3">
             <div className="flex items-center gap-3">
               {studioPrefs.joystickEnabled ? (
                 <div
@@ -1760,100 +2576,176 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {isRomance ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setShowGiftShop(true)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs font-semibold text-rose-200 whitespace-nowrap shrink-0"
-                  >
-                    <Gift className="w-3.5 h-3.5" />
-                    Toko Hadiah ({snapshot.romanceProgress.allowanceCoins})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.restAtCafeOrNextDay()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-xs font-semibold text-amber-200 whitespace-nowrap shrink-0"
-                  >
-                    <Coffee className="w-3.5 h-3.5" />
-                    Istirahat / Hari Baru
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.triggerPhoto()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg bg-purple-500/15 border border-purple-500/35 text-xs font-semibold text-purple-300 whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    [Space] Foto Kenangan
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.triggerContextAction()}
-                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 text-xs font-bold whitespace-nowrap shrink-0"
-                  >
-                    <Heart className="w-3.5 h-3.5" />
-                    [E] Sapa / Interaksi
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.toggleSneak()}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg text-xs font-semibold border whitespace-nowrap shrink-0 ${
-                      snapshot.isSneaking
-                        ? 'bg-sky-500 text-slate-950 border-sky-400'
-                        : 'bg-[#0c1018] border-[#243048] text-slate-200'
-                    }`}
-                  >
-                    <Footprints className="w-3.5 h-3.5" />
-                    [C] Sneak
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.triggerEmp()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg bg-cyan-500/15 border border-cyan-500/35 text-xs font-semibold text-cyan-300 whitespace-nowrap shrink-0"
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                    [Q] EMP ({snapshot.empCharges})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.triggerDecoy()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-xs font-semibold text-amber-300 whitespace-nowrap shrink-0"
-                  >
-                    <Radio className="w-3.5 h-3.5" />
-                    [G] Decoy ({snapshot.decoyCharges})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.triggerSmoke()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg bg-slate-500/15 border border-slate-500/35 text-xs font-semibold text-slate-200 whitespace-nowrap shrink-0"
-                  >
-                    <CloudFog className="w-3.5 h-3.5" />
-                    [F] Smoke ({snapshot.smokeCharges})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.triggerPhoto()}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 rounded-lg bg-purple-500/15 border border-purple-500/35 text-xs font-semibold text-purple-300 whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    [Space] Foto
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.triggerContextAction()}
-                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold whitespace-nowrap shrink-0"
-                  >
-                    <Terminal className="w-3.5 h-3.5" />
-                    [E] Interaksi
-                  </button>
-                </>
-              )}
-            </div>
+            {!isRomance && (
+              <div className="flex flex-wrap items-center gap-1.5 flex-1 justify-end">
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.toggleSneak()}
+                  className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+                    snapshot.isSneaking
+                      ? 'bg-sky-500 text-slate-950 border-sky-400'
+                      : 'bg-[#0c1018] border-[#243048] text-slate-200'
+                  }`}
+                >
+                  <Footprints className="w-3.5 h-3.5" />
+                  <span>Sneak</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRadialWheel((v) => !v)}
+                  className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-semibold whitespace-nowrap ${
+                    showRadialWheel
+                      ? 'bg-sky-500/25 border-sky-400 text-sky-100'
+                      : 'bg-[#0c1018] border-sky-500/40 hover:border-sky-400 text-sky-300'
+                  }`}
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>Gadget ({snapshot.empCharges + snapshot.decoyCharges + snapshot.smokeCharges})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const vfUnlock = isPlayerFeatureUnlocked(
+                      snapshot.romanceProgress,
+                      'viewfinder_training'
+                    );
+                    if (!vfUnlock.unlocked) {
+                      pushToast('Viewfinder Terkunci', vfUnlock.reason, 'warning');
+                      return;
+                    }
+                    engineRef.current?.toggleViewfinder();
+                  }}
+                  className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-semibold whitespace-nowrap ${
+                    !isPlayerFeatureUnlocked(snapshot.romanceProgress, 'viewfinder_training').unlocked
+                      ? 'bg-slate-900/60 border-slate-700 text-slate-500'
+                      : snapshot.viewfinderActive
+                        ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                        : 'bg-[#0c1018] border-[#243048] hover:border-sky-400/50 text-sky-200'
+                  }`}
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>Viewfinder</span>
+                </button>
+              </div>
+            )}
           </div>
+
+          {/* Viewfinder Lens Focus Calibration Strip */}
+          {snapshot.viewfinderActive && (
+            <div className="bg-[#0d1522] border border-emerald-500/45 rounded-xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+                <span className="inline-flex items-center gap-1.5 font-bold text-emerald-300">
+                  <Crosshair className="w-3.5 h-3.5" />
+                  KALIBRASI VIEWFINDER (0.35x · Zoom {snapshot.viewfinderZoom.toFixed(2)}x ·{' '}
+                  {snapshot.viewfinderTimeLeftSec.toFixed(1)}s/{snapshot.viewfinderMaxSec.toFixed(1)}s)
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
+                    snapshot.lensInSweetSpot
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                      : 'bg-amber-500/15 border-amber-400/60 text-amber-200'
+                  }`}
+                >
+                  {snapshot.lensInSweetSpot
+                    ? 'FOKUS TERKUNCI (+25% BONUS)'
+                    : `TARGET ZONA HIJAU: ${Math.max(0, snapshot.lensTargetFocus - snapshot.lensTolerance)}–${Math.min(100, snapshot.lensTargetFocus + snapshot.lensTolerance)} (Saat ini ${snapshot.lensFocusValue})`}
+                </span>
+              </div>
+              <div className="relative flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.nudgeLensFocus(-5)}
+                  className="px-2 py-1 rounded bg-[#151f32] border border-[#283856] text-xs font-mono text-slate-200 hover:border-sky-400 shrink-0"
+                >
+                  [ -5 ]
+                </button>
+                <div className="relative flex-1">
+                  <div
+                    className="absolute top-1/2 -translate-y-1/2 h-3 bg-emerald-500/25 border-x border-emerald-400 pointer-events-none rounded-sm"
+                    style={{
+                      left: `${Math.max(0, snapshot.lensTargetFocus - snapshot.lensTolerance)}%`,
+                      width: `${Math.min(100, snapshot.lensTargetFocus + snapshot.lensTolerance) - Math.max(0, snapshot.lensTargetFocus - snapshot.lensTolerance)}%`,
+                    }}
+                  />
+                  <input
+                    type="range"
+                    aria-label="Kalibrasi Fokus Lensa Kamera"
+                    min={0}
+                    max={100}
+                    value={snapshot.lensFocusValue}
+                    onChange={(e) => engineRef.current?.setLensFocusValue(Number(e.target.value))}
+                    className="relative w-full accent-emerald-400 cursor-pointer"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.nudgeLensFocus(5)}
+                  className="px-2 py-1 rounded bg-[#151f32] border border-[#283856] text-xs font-mono text-slate-200 hover:border-sky-400 shrink-0"
+                >
+                  [ +5 ]
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* NPC Persona Live Switcher Strip (Strict / Curious / Lazy — Studio Mode only) */}
+          {studioModeEnabled && !isRomance && snapshot.guardsMeta.length > 0 && (
+            <div className="bg-[#121722] border border-[#1e2638] rounded-xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-slate-200">
+                  NPC Persona Riverpod Controller (Pathfinding &amp; Sensitivitas)
+                </span>
+                <span className="text-[11px] font-mono text-slate-400">
+                  Strict · Curious · Lazy
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {(snapshot.guardsMeta.filter((g) => g.roomId === snapshot.activeRoomId).length > 0
+                  ? snapshot.guardsMeta.filter((g) => g.roomId === snapshot.activeRoomId)
+                  : snapshot.guardsMeta.slice(0, 4)
+                ).map((guard) => (
+                  <div
+                    key={guard.id}
+                    className="p-2 rounded-lg bg-[#0b0f18] border border-[#1f293d] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-100 truncate">{guard.name}</div>
+                      <div className="text-[10px] font-mono text-slate-400">
+                        {guard.roomId} · {guard.state}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {NPC_PERSONA_LIST.map((p) => {
+                        const active = guard.persona === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() =>
+                              engineRef.current?.setGuardPersonaOverride(guard.id, p.id as NpcPersonaType)
+                            }
+                            title={p.description}
+                            className={`px-2 py-1 rounded border text-[10px] font-mono font-bold transition-colors whitespace-nowrap shrink-0 ${
+                              active
+                                ? 'text-slate-950'
+                                : 'bg-[#151c2b] border-[#26334d] text-slate-300 hover:text-white'
+                            }`}
+                            style={
+                              active
+                                ? { backgroundColor: p.accentColor, borderColor: p.accentColor }
+                                : undefined
+                            }
+                          >
+                            {p.shortTag}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Right Panel: Quest Flow + Romance 24h Schedule / NPC Affection + Inventory DAO */}
@@ -1863,9 +2755,11 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
               <span className="text-xs font-bold text-slate-100">
                 {isRomance
                   ? 'Alur Kencan Kampus'
-                  : `Alur Quest (${snapshot.missionMode === 'chapter_2' ? 'Chapter 2' : 'Skema Studio'})`}
+                  : isNightInfil
+                    ? 'Infiltrasi Kamar Malam (5 Lokasi)'
+                    : `Alur Quest (${snapshot.missionMode === 'chapter_2' ? 'Chapter 2' : 'Skema Studio'})`}
               </span>
-              {onOpenStudioWorld && !isRomance && (
+              {studioModeEnabled && onOpenStudioWorld && !isRomance && !isNightInfil && (
                 <button
                   type="button"
                   onClick={onOpenStudioWorld}
@@ -1999,6 +2893,7 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
                   {snapshot.romanceProgress.allowanceCoins} Koin
                 </span>
               ) : (
+                studioModeEnabled &&
                 onOpenStudioSave && (
                   <button
                     type="button"
@@ -2030,42 +2925,46 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
               ))}
             </div>
 
-            <div className="pt-2 border-t border-[#1e2638] space-y-1">
-              {Object.entries(snapshot.flags).map(([key, val]) => (
-                <div key={key} className="flex items-center justify-between text-[11px] font-mono">
-                  <span className="text-slate-400 truncate">{key}</span>
-                  <span className={val ? 'text-emerald-400' : 'text-slate-600'}>
-                    {val ? 'true' : 'false'}
-                  </span>
+            {studioModeEnabled && (
+              <>
+                <div className="pt-2 border-t border-[#1e2638] space-y-1">
+                  {Object.entries(snapshot.flags).map(([key, val]) => (
+                    <div key={key} className="flex items-center justify-between text-[11px] font-mono">
+                      <span className="text-slate-400 truncate">{key}</span>
+                      <span className={val ? 'text-emerald-400' : 'text-slate-600'}>
+                        {val ? 'true' : 'false'}
+                      </span>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
 
-            <div className="pt-2 border-t border-[#1e2638] flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={handleExportSaveJson}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] hover:border-cyan-500/40 text-[11px] text-cyan-300 whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Ekspor JSON
-              </button>
-              <button
-                type="button"
-                onClick={() => fileImportRef.current?.click()}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] hover:border-emerald-500/40 text-[11px] text-emerald-300 whitespace-nowrap"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                Impor JSON
-              </button>
-              <input
-                ref={fileImportRef}
-                type="file"
-                accept="application/json"
-                className="hidden"
-                onChange={handleImportSaveJson}
-              />
-            </div>
+                <div className="pt-2 border-t border-[#1e2638] flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExportSaveJson}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] hover:border-cyan-500/40 text-[11px] text-cyan-300 whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Ekspor JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileImportRef.current?.click()}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0c1018] border border-[#243048] hover:border-emerald-500/40 text-[11px] text-emerald-300 whitespace-nowrap"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    Impor JSON
+                  </button>
+                  <input
+                    ref={fileImportRef}
+                    type="file"
+                    accept="application/json"
+                    className="hidden"
+                    onChange={handleImportSaveJson}
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           <div className="bg-[#0c1018] border border-[#1e2638] rounded-xl p-3 text-xs text-slate-400 space-y-1">
@@ -2074,7 +2973,7 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
               Kontrol Keyboard Lengkap
             </div>
             <p className="text-[11px] leading-relaxed">
-              WASD/Panah · [C] Sneak · [Q] EMP · [G] Decoy · [F] Smoke · [Space] Foto · [E] Interaksi / Mini-Game · [P] Pause
+              WASD/Panah · [Tab] Gadget Wheel · [C] Sneak/Spy Cam · [V] Viewfinder · [ [ / ] ] Fokus Lensa · [R] Ghost Replay · [Q] EMP · [G] Decoy · [F] Smoke · [Space] Foto · [E] Interaksi · [P] Pause
             </p>
           </div>
         </div>
@@ -2281,8 +3180,27 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
         slotKey={snapshot.scheduleSlotKey}
         audioController={audioControllerRef.current ?? undefined}
         onUpdateProgress={handleSyncRecProgress}
+        onOpenJoggingCombat={(enemyId) => {
+          setJoggingInitialEnemyId(enemyId ?? null);
+          setShowJoggingCombat(true);
+        }}
         onToast={pushToast}
         onClose={() => setShowCampusLifeHub(false)}
+      />
+
+      {/* Jogging & Turn-Based Combat Arena Modal */}
+      <JoggingTurnCombatModal
+        isOpen={showJoggingCombat}
+        progress={relSnapshot.progress}
+        slotKey={snapshot.scheduleSlotKey}
+        audioController={audioControllerRef.current ?? undefined}
+        initialEnemyId={joggingInitialEnemyId}
+        onUpdateProgress={handleSyncRecProgress}
+        onToast={pushToast}
+        onClose={() => {
+          setShowJoggingCombat(false);
+          setJoggingInitialEnemyId(null);
+        }}
       />
 
       {/* REC Night Camera Missions, Upload Portal & Skill Tree Hub */}
@@ -2424,6 +3342,257 @@ export const FullStealthGame: React.FC<FullStealthGameProps> = ({
         isOpen={Boolean(dialogueNode)}
         onClose={() => setDialogueNode(null)}
         dialogue={dialogueNode ?? undefined}
+      />
+
+      <StealthRadialWheel
+        open={showRadialWheel}
+        onClose={() => setShowRadialWheel(false)}
+        empCount={snapshot.empCharges}
+        decoyCount={snapshot.decoyCharges}
+        smokeCount={snapshot.smokeCharges}
+        viewfinderActive={snapshot.viewfinderActive}
+        spyCamUnlocked={isPlayerFeatureUnlocked(snapshot.romanceProgress, 'spy_cam').unlocked}
+        ghostReplayUnlocked={isPlayerFeatureUnlocked(snapshot.romanceProgress, 'ghost_replay').unlocked}
+        ghostReplayActive={snapshot.ghostReplayEnabled}
+        onSelect={(action: StealthRadialGadgetAction) => {
+          setShowRadialWheel(false);
+          const eng = engineRef.current;
+          if (!eng) return;
+          if (action === 'emp') eng.triggerEmp();
+          else if (action === 'decoy') eng.triggerDecoy();
+          else if (action === 'smoke') eng.triggerSmoke();
+          else if (action === 'viewfinder') {
+            const vfCheck = isPlayerFeatureUnlocked(snapshot.romanceProgress, 'viewfinder_training');
+            if (!vfCheck.unlocked) pushToast('Viewfinder Terkunci', vfCheck.reason, 'warning');
+            else eng.toggleViewfinder();
+          } else if (action === 'spy_cam') {
+            const spyCheck = isPlayerFeatureUnlocked(snapshot.romanceProgress, 'spy_cam');
+            if (!spyCheck.unlocked) pushToast('Spy Cam Terkunci', spyCheck.reason, 'warning');
+            else eng.deployHiddenCameraHere();
+          } else if (action === 'ghost_replay') {
+            const ghostCheck = isPlayerFeatureUnlocked(snapshot.romanceProgress, 'ghost_replay');
+            if (!ghostCheck.unlocked) pushToast('Ghost Replay Terkunci', ghostCheck.reason, 'warning');
+            else eng.toggleGhostReplay();
+          }
+        }}
+      />
+
+      <InGamePhoneModal
+        open={showPhoneModal}
+        initialTab={phoneInitialTab}
+        onClose={() => setShowPhoneModal(false)}
+        progress={relSnapshot.progress}
+        audioController={audioControllerRef.current ?? undefined}
+        onUpdateProgress={(nextProg, toastTitle, toastDetail) => {
+          handleSyncRecProgress(nextProg);
+          if (toastTitle && toastDetail) {
+            pushToast(toastTitle, toastDetail, 'info');
+          }
+        }}
+        onStartDialogue={(charId) => {
+          setShowPhoneModal(false);
+          const charDef = ROMANCE_CHARACTERS.find((c) => c.id === charId);
+          const roomId = charDef?.schedule[snapshot.scheduleSlotKey]?.roomId ?? snapshot.activeRoomId;
+          setPixelVnMode(true);
+          engineRef.current?.navigateToRoom(roomId);
+          relEngineRef.current?.startCharacterRoute(charId, snapshot.scheduleSlotKey, roomId);
+        }}
+        onLaunchMysteryChapter={(chapter) => {
+          setShowPhoneModal(false);
+          setPixelVnMode(true);
+          relEngineRef.current?.startMysteryChapterScene(chapter);
+        }}
+        onLaunchConsequenceScene={() => {
+          const p = relSnapshot.progress.consequenceState?.activePenalty;
+          if (!p) return;
+          setShowPhoneModal(false);
+          setPixelVnMode(true);
+          relEngineRef.current?.startConsequenceScene(p);
+        }}
+        onOpenCampusHub={() => {
+          setShowPhoneModal(false);
+          setShowCampusLifeHub(true);
+        }}
+        onOpenNightHub={() => {
+          setShowPhoneModal(false);
+          setShowNightCameraHub(true);
+        }}
+        onOpenJoggingCombat={() => {
+          setShowPhoneModal(false);
+          setJoggingInitialEnemyId(null);
+          setShowJoggingCombat(true);
+        }}
+        onOpenGallery={() => {
+          setShowPhoneModal(false);
+          setShowGalleryModal(true);
+        }}
+        onOpenGiftShop={() => {
+          setShowPhoneModal(false);
+          setShowGiftShop(true);
+        }}
+        onOpenChatQuiz={() => {
+          setShowPhoneModal(false);
+          setActiveMiniGame({ mode: 'chat_quiz', charId: 'yuna_pixel' });
+        }}
+        onOpenCafeMemory={() => {
+          setShowPhoneModal(false);
+          setActiveMiniGame({ mode: 'cafe_memory', charId: 'nadia_cafe' });
+        }}
+        onOpenJournal={() => {
+          setShowPhoneModal(false);
+          setShowJournalModal(true);
+        }}
+        onOpenArchives={() => {
+          setShowPhoneModal(false);
+          setShowArchivesModal(true);
+        }}
+        onOpenAliasModal={() => {
+          setShowPhoneModal(false);
+          setShowAliasModal(true);
+        }}
+        onOpenCloudSave={() => {
+          setShowPhoneModal(false);
+          setShowCloudSaveModal(true);
+        }}
+        onEnterNightInfiltration={() => {
+          const check = isPlayerFeatureUnlocked(relSnapshot.progress, 'night_infiltration');
+          if (!check.unlocked) {
+            pushToast('Infiltrasi Malam Terkunci', check.reason, 'warning');
+            return;
+          }
+          setShowPhoneModal(false);
+          handleLaunchNightCameraMission(
+            NIGHT_INFILTRATION_TARGETS[0].roomId,
+            'Operasi Kamera Malam (5 Kamar)'
+          );
+        }}
+      />
+
+      <CloudSaveModal
+        open={showCloudSaveModal}
+        onClose={() => setShowCloudSaveModal(false)}
+        romanceProgress={relSnapshot.progress}
+        playerPosition={
+          engineRef.current?.getPlayerPosition() ?? {
+            activeRoomId: snapshot.activeRoomId,
+            playerX: snapshot.telemetry.playerX,
+            playerY: snapshot.telemetry.playerY,
+          }
+        }
+        onApplyCloudRestore={(nextProgress, nextPosition) => {
+          handleSyncRecProgress(nextProgress);
+          engineRef.current?.restoreCloudPosition(
+            nextPosition.activeRoomId,
+            nextPosition.playerX,
+            nextPosition.playerY
+          );
+        }}
+        onToast={pushToast}
+      />
+
+      <CaseMapOverlay
+        open={showCaseMapModal}
+        onClose={() => setShowCaseMapModal(false)}
+        progress={relSnapshot.progress}
+        onStartDialogue={(charId) => {
+          setShowCaseMapModal(false);
+          const charDef = ROMANCE_CHARACTERS.find((c) => c.id === charId);
+          const roomId = charDef?.schedule[snapshot.scheduleSlotKey]?.roomId ?? snapshot.activeRoomId;
+          setPixelVnMode(true);
+          engineRef.current?.navigateToRoom(roomId);
+          relEngineRef.current?.startCharacterRoute(charId, snapshot.scheduleSlotKey, roomId);
+        }}
+        onOpenNightInfiltration={() => {
+          setShowCaseMapModal(false);
+          const check = isPlayerFeatureUnlocked(relSnapshot.progress, 'night_infiltration');
+          if (!check.unlocked) {
+            pushToast('Infiltrasi Malam Terkunci', check.reason, 'warning');
+            return;
+          }
+          handleLaunchNightCameraMission(
+            NIGHT_INFILTRATION_TARGETS[0].roomId,
+            'Operasi Kamera Malam (5 Kamar)'
+          );
+        }}
+      />
+
+      <PrologueDirector
+        open={showPrologueDirector}
+        playerName={relSnapshot.progress.playerName || 'Nita'}
+        onComplete={(bg, name) => {
+          setShowPrologueDirector(false);
+          relEngineRef.current?.setPlayerName(name, true);
+          const curProg = relEngineRef.current?.getProgress();
+          if (curProg) {
+            relEngineRef.current?.syncExternalProgress({
+              ...curProg,
+              prologueCompleted: true,
+              prologueBackground: bg,
+              stealthPoints: (curProg.stealthPoints ?? 25) + (bg === 'mysterious_photographer' ? 25 : 10),
+              allowanceCoins: curProg.allowanceCoins + (bg === 'independent_journalist' ? 50 : 20),
+            });
+          }
+          pushToast(
+            'Latar Belakang Ditetapkan',
+            bg === 'mysterious_photographer'
+              ? 'Bonus Lensa Viewfinder aktif (+25 SP)'
+              : bg === 'independent_journalist'
+                ? 'Bonus Jurnalis aktif (+¢50 Koin)'
+                : 'Bonus Beasiswa aktif (+ Afeksi sosial)',
+            'success'
+          );
+        }}
+      />
+      <GlitchedHeartOverlay fxType={riskFxType} onDone={handleClearRiskFx} />
+      <StealthQteOverlay
+        active={Boolean(stealthQteState?.active)}
+        contextLabel={stealthQteState?.contextLabel}
+        onSuccess={() => {
+          const cb = stealthQteState?.onWin;
+          setStealthQteState(null);
+          cb?.();
+        }}
+        onFailure={() => {
+          const cb = stealthQteState?.onLose;
+          setStealthQteState(null);
+          cb?.();
+        }}
+      />
+      <RelationshipJournalModal
+        open={showJournalModal}
+        progress={relSnapshot.progress}
+        onClose={() => setShowJournalModal(false)}
+      />
+      <MidnightArchivesModal
+        open={showArchivesModal}
+        progress={relSnapshot.progress}
+        audioController={audioControllerRef.current ?? undefined}
+        onClose={() => setShowArchivesModal(false)}
+      />
+      <AliasIdentityModal
+        open={showAliasModal}
+        progress={relSnapshot.progress}
+        onClose={() => setShowAliasModal(false)}
+        activeAliasId={activeAliasId}
+        onSelectAlias={(a) => {
+          setActiveAliasId(a);
+          relEngineRef.current?.setActiveAliasId(a);
+          engineRef.current?.setActiveAliasId(a);
+          setShowAliasModal(false);
+          pushToast('Alias Diperbarui', `Persona penyamaran aktif: ${a}`, 'success');
+        }}
+      />
+      </div>
+      </CompactUIContainer>
+
+      <EventNotifier
+        event={activeEmergentEvent}
+        activeRoomId={snapshot.activeRoomId}
+        onJumpToRoom={(roomId) => {
+          engineRef.current?.navigateToRoom(roomId);
+          pushToast('Menuju Lokasi Event', `Berpindah ke ${roomId}`, 'info');
+        }}
+        onCompleteEvent={handleCompleteEmergentEvent}
       />
     </div>
   );

@@ -12,10 +12,13 @@ import {
   Check,
   GitCompare,
   Eye,
+  GitBranch,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   CapturedReplaySession,
   CapturedReplayFrame,
+  ReplayChoiceEntry,
   buildSampleReplaySession,
 } from '../types/replaySession';
 
@@ -38,8 +41,11 @@ export const ReplayDebugger: React.FC<ReplayDebuggerProps> = ({
     buildSampleReplaySession();
 
   const frames = activeSession.frames;
+  const choiceHistory: ReplayChoiceEntry[] = activeSession.choiceHistory ?? [];
   const [frameIdx, setFrameIdx] = useState<number>(0);
   const [baselineIdx, setBaselineIdx] = useState<number>(0);
+  const [selectedChoiceIdx, setSelectedChoiceIdx] = useState<number>(0);
+  const [copiedChoiceTrail, setCopiedChoiceTrail] = useState<boolean>(false);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speed, setSpeed] = useState<0.5 | 1 | 2>(1);
   const [importError, setImportError] = useState<string>('');
@@ -52,10 +58,13 @@ export const ReplayDebugger: React.FC<ReplayDebuggerProps> = ({
     setIsPlaying(false);
     setFrameIdx(0);
     setBaselineIdx(0);
+    setSelectedChoiceIdx(0);
   }, [activeSession.id]);
 
   const currentFrame: CapturedReplayFrame = frames[frameIdx] || frames[0];
   const baselineFrame: CapturedReplayFrame = frames[baselineIdx] || frames[0];
+  const selectedChoice: ReplayChoiceEntry | undefined =
+    choiceHistory[selectedChoiceIdx] ?? choiceHistory[choiceHistory.length - 1];
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -218,6 +227,7 @@ export const ReplayDebugger: React.FC<ReplayDebuggerProps> = ({
           source: 'imported',
           createdAt: new Date().toLocaleTimeString('id-ID', { hour12: false }),
           frames: importedFrames,
+          choiceHistory: Array.isArray(parsed.choiceHistory) ? parsed.choiceHistory : [],
         });
       } catch {
         setImportError('Gagal membaca JSON. Pastikan format sesuai skema ReplaySession.');
@@ -252,6 +262,21 @@ export const ReplayDebugger: React.FC<ReplayDebuggerProps> = ({
     navigator.clipboard.writeText(report);
     setCopiedReport(true);
     setTimeout(() => setCopiedReport(false), 1800);
+  };
+
+  const copyChoiceBreadcrumbs = () => {
+    if (choiceHistory.length === 0) return;
+    const lines = [
+      `CHOICE HISTORY BREADCRUMB — ${activeSession.name}`,
+      ...choiceHistory.map((c, idx) => {
+        const hh = String(Math.floor(c.gameTimeMinutes / 60) % 24).padStart(2, '0');
+        const mm = String(c.gameTimeMinutes % 60).padStart(2, '0');
+        return `${idx + 1}. [Hari #${c.dayCount} ${hh}:${mm}] ${c.speakerName} (${c.roomName}) -> "${c.choiceLabel}" [${c.riskLevel.toUpperCase()} | Aff ${c.affectionDelta >= 0 ? `+${c.affectionDelta}` : c.affectionDelta}% | Susp +${c.suspicionDelta}%]`;
+      }),
+    ].join('\n');
+    navigator.clipboard.writeText(lines);
+    setCopiedChoiceTrail(true);
+    setTimeout(() => setCopiedChoiceTrail(false), 1800);
   };
 
   const suspicionDeltaTotal = Math.round(
@@ -558,6 +583,160 @@ export const ReplayDebugger: React.FC<ReplayDebuggerProps> = ({
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Choice History Breadcrumb Trail (VN Decision Path) */}
+      <div className="p-4 rounded-xl bg-[#0c1018] border border-[#1e2638] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1e2638]">
+          <div>
+            <h4 className="text-xs font-bold text-white flex items-center gap-1.5 font-['Plus_Jakarta_Sans']">
+              <GitBranch className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Choice History (Breadcrumb Jalur Pilihan Dialog VN)</span>
+            </h4>
+            <p className="text-[11px] text-slate-400 font-['DM_Sans']">
+              Rekaman otomatis setiap cabang dialog yang dipilih pemain pada sesi aktif.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+              {choiceHistory.length} pilihan tercatat
+            </span>
+            {choiceHistory.length > 0 && (
+              <button
+                type="button"
+                onClick={copyChoiceBreadcrumbs}
+                className="px-2.5 py-1 rounded bg-[#121722] hover:bg-[#192233] border border-[#243048] text-[11px] font-mono text-sky-300 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+              >
+                {copiedChoiceTrail ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedChoiceTrail ? 'Tersalin' : 'Salin Breadcrumb'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {choiceHistory.length === 0 ? (
+          <div className="p-4 rounded-lg bg-[#121722] border border-[#1e2638] text-xs text-slate-400 font-['DM_Sans']">
+            Belum ada pilihan dialog VN tercatat di sesi ini. Pilih opsi dialog di Simulator untuk melihat jejak breadcrumb keputusan secara otomatis.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {/* Horizontal Breadcrumb Stepper */}
+            <nav
+              aria-label="Breadcrumb pilihan dialog VN"
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {choiceHistory.map((entry, idx) => {
+                const isSelected = selectedChoice?.id === entry.id;
+                const riskClass =
+                  entry.riskLevel === 'timeout'
+                    ? 'border-rose-500/60 text-rose-200 bg-rose-950/35'
+                    : entry.riskLevel === 'risky'
+                      ? 'border-amber-500/55 text-amber-200 bg-amber-950/30'
+                      : 'border-emerald-500/40 text-emerald-200 bg-emerald-950/25';
+                return (
+                  <React.Fragment key={entry.id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedChoiceIdx(idx)}
+                      className={`px-2.5 py-1.5 rounded-lg border text-left transition-colors inline-flex items-center gap-1.5 max-w-[240px] ${
+                        isSelected
+                          ? 'bg-sky-500/15 border-sky-400 text-white'
+                          : riskClass
+                      }`}
+                    >
+                      <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                        #{idx + 1}
+                      </span>
+                      <span className="text-[11px] font-semibold truncate">
+                        {entry.speakerName}: {entry.choiceLabel}
+                      </span>
+                    </button>
+                    {idx < choiceHistory.length - 1 && (
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </nav>
+
+            {/* Selected Choice Node Inspector */}
+            {selectedChoice && (
+              <div className="p-3.5 rounded-lg bg-[#121722] border border-[#1e2638] grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                <div className="md:col-span-7 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                    <span className="text-sky-300 font-bold">{selectedChoice.speakerName}</span>
+                    <span aria-hidden="true">&middot;</span>
+                    <span className="text-slate-300">{selectedChoice.roomName}</span>
+                    <span aria-hidden="true">&middot;</span>
+                    <span className="text-slate-400 tabular-nums">
+                      Hari #{selectedChoice.dayCount} ·{' '}
+                      {String(Math.floor(selectedChoice.gameTimeMinutes / 60) % 24).padStart(2, '0')}:
+                      {String(selectedChoice.gameTimeMinutes % 60).padStart(2, '0')}
+                    </span>
+                  </div>
+                  <div className="text-sm font-medium text-white font-['DM_Sans']">
+                    &ldquo;{selectedChoice.choiceLabel}&rdquo;
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-500">
+                    Node: {selectedChoice.nodeId} &rarr; Choice: {selectedChoice.choiceId}
+                  </div>
+                </div>
+
+                <div className="md:col-span-5 grid grid-cols-3 gap-2 text-xs font-mono tabular-nums">
+                  <div className="p-2 rounded bg-[#0c1018] border border-[#1e2638]">
+                    <div className="text-[10px] text-slate-400">Risiko</div>
+                    <div
+                      className={`font-bold flex items-center gap-1 ${
+                        selectedChoice.riskLevel === 'timeout'
+                          ? 'text-rose-400'
+                          : selectedChoice.riskLevel === 'risky'
+                            ? 'text-amber-300'
+                            : 'text-emerald-400'
+                      }`}
+                    >
+                      {selectedChoice.riskLevel !== 'safe' && <ShieldAlert className="w-3 h-3 shrink-0" />}
+                      <span>
+                        {selectedChoice.riskLevel === 'timeout'
+                          ? 'TIMEOUT'
+                          : selectedChoice.riskLevel === 'risky'
+                            ? 'RISKY'
+                            : 'SAFE'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[#0c1018] border border-[#1e2638]">
+                    <div className="text-[10px] text-slate-400">Afeksi</div>
+                    <div
+                      className={`font-bold ${
+                        selectedChoice.affectionDelta > 0
+                          ? 'text-emerald-400'
+                          : selectedChoice.affectionDelta < 0
+                            ? 'text-rose-400'
+                            : 'text-slate-300'
+                      }`}
+                    >
+                      {selectedChoice.affectionDelta >= 0
+                        ? `+${selectedChoice.affectionDelta}%`
+                        : `${selectedChoice.affectionDelta}%`}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[#0c1018] border border-[#1e2638]">
+                    <div className="text-[10px] text-slate-400">Kecurigaan</div>
+                    <div
+                      className={`font-bold ${
+                        selectedChoice.suspicionDelta > 0 ? 'text-amber-300' : 'text-slate-300'
+                      }`}
+                    >
+                      {selectedChoice.suspicionDelta >= 0
+                        ? `+${selectedChoice.suspicionDelta}%`
+                        : `${selectedChoice.suspicionDelta}%`}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
